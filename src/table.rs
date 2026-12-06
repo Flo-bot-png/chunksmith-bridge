@@ -1,38 +1,20 @@
-//! Block states and biomes as Sunrise numbers them in its far terrain.
+//! Block states and their map colours, as the game gives them.
 //!
-//! Sunrise keeps a server's far terrain with the game's numeric block state ids (vanilla 26.3's
-//! state registry, in registry order) and the biome ids of the server's registry (vanilla sorts
-//! it by identifier, path first). A mod only sees block states by name, so the state list is
-//! shipped with the mod (`states_data.rs`, made from the game's own list) and what each state is
-//! (solid, leaves, water, its light) is asked from the game once.
+//! Chunksmith's palettes name block states (`minecraft:grass_block[snowy=false]`). The far terrain
+//! is drawn in each state's map colour (`BlockState.getMapColor`, what a map shows), so the mod
+//! asks the game once for every state of vanilla's list (`states_data.rs`, made from the game's
+//! own list) and keeps the answers.
 
 use std::collections::HashMap;
 use std::io::Read;
 
-/// `lod::state_kinds` bits, as Sunrise's far terrain uses them.
-pub const KEPT: u8 = 1;
-pub const FLUID: u8 = 2;
-pub const AIR: u8 = 4;
-pub const WATERY: u8 = 8;
-
 use crate::states_data::STATES;
 
-/// Vanilla's biomes sorted by path: only a fallback, for when the game didn't list its own
-/// (`biome_colors`), which on a server follow the server's registry.
-const BIOMES: [&str; 66] = [
-    "badlands", "bamboo_jungle", "basalt_deltas", "beach", "birch_forest", "cherry_grove",
-    "cold_ocean", "crimson_forest", "dark_forest", "deep_cold_ocean", "deep_dark",
-    "deep_frozen_ocean", "deep_lukewarm_ocean", "deep_ocean", "desert", "dripstone_caves",
-    "end_barrens", "end_highlands", "end_midlands", "eroded_badlands", "flower_forest", "forest",
-    "frozen_ocean", "frozen_peaks", "frozen_river", "grove", "ice_spikes", "jagged_peaks", "jungle",
-    "lukewarm_ocean", "lush_caves", "mangrove_swamp", "meadow", "mushroom_fields", "nether_wastes",
-    "ocean", "old_growth_birch_forest", "old_growth_pine_taiga", "old_growth_spruce_taiga",
-    "pale_garden", "plains", "river", "savanna", "savanna_plateau", "small_end_islands",
-    "snowy_beach", "snowy_plains", "snowy_slopes", "snowy_taiga", "soul_sand_valley",
-    "sparse_jungle", "stony_peaks", "stony_shore", "sulfur_caves", "sunflower_plains", "swamp", "taiga", "the_end",
-    "the_void", "warm_ocean", "warped_forest", "windswept_forest", "windswept_gravelly_hills",
-    "windswept_hills", "windswept_savanna", "wooded_badlands",
-];
+/// `MapColor` ids the far terrain tints by biome or treats on its own.
+pub const MAP_NONE: u8 = 0;
+pub const MAP_GRASS: u8 = 1;
+pub const MAP_PLANT: u8 = 7;
+pub const MAP_WATER: u8 = 12;
 
 pub fn state_names() -> Vec<String> {
     let mut text = String::new();
@@ -40,92 +22,103 @@ pub fn state_names() -> Vec<String> {
     text.lines().map(str::to_owned).collect()
 }
 
-/// Blocks that fill their cell without drawing solid (`lod::nearly_full`).
-fn nearly_full(name: &str) -> bool {
-    matches!(
-        name,
-        "minecraft:powder_snow" | "minecraft:dirt_path" | "minecraft:farmland" | "minecraft:honey_block"
-    ) || name.ends_with("_stairs")
-        || name.ends_with("_slab")
-        || name.contains("fence")
-        || name.contains("_wall")
-        || name.contains("bars")
-        || name.contains("_pane")
-        || name.contains("chain")
-        || name.contains("ladder")
-}
-
-/// Full blocks that don't draw solid but collide as a full cube (glass, ice, slime ...): Sunrise
-/// keeps what has full collision, which the mod interface doesn't tell.
-fn full_but_clear(name: &str) -> bool {
-    name.contains("glass") && !name.contains("pane")
-        || matches!(
-            name,
-            "minecraft:ice" | "minecraft:packed_ice" | "minecraft:blue_ice" | "minecraft:frosted_ice"
-                | "minecraft:slime_block" | "minecraft:mangrove_roots" | "minecraft:beacon"
-                | "minecraft:spawner" | "minecraft:trial_spawner" | "minecraft:vault"
-                | "minecraft:cactus" | "minecraft:mud" | "minecraft:soul_sand"
-        )
-        || name.ends_with("_grate")
-}
-
-/// Without the game's answer: full blocks are most blocks; these are the thin or small ones.
-pub fn guess_solid(full: &str) -> bool {
+/// Map colour ids for when the game didn't answer: enough to tell land, plants and water apart.
+pub fn guess_map(full: &str) -> u8 {
     let name = full.split('[').next().unwrap_or(full);
-    const THIN: [&str; 48] = [
-        "air", "torch", "flower", "sapling", "button", "lever", "rail", "carpet", "sign", "banner",
-        "pressure_plate", "redstone_wire", "tripwire", "fire", "vine", "wheat", "carrots",
-        "potatoes", "beetroots", "mushroom", "sugar_cane", "bamboo", "kelp", "seagrass", "grass",
-        "fern", "dead_bush", "snow", "cobweb", "lantern", "candle", "head", "skull", "pot",
-        "lily_pad", "scaffolding", "door", "bed", "glass", "leaves", "water", "lava", "coral",
-        "pickle", "berry", "roots", "dripleaf", "lichen",
-    ];
-    !THIN.iter().any(|t| name.contains(t)) && !nearly_full(name) && !full_but_clear(name)
-        || matches!(name, "minecraft:snow_block" | "minecraft:mushroom_stem" | "minecraft:red_mushroom_block"
-            | "minecraft:brown_mushroom_block" | "minecraft:grass_block" | "minecraft:moss_block")
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    if matches!(name, "air" | "cave_air" | "void_air") || name.contains("glass") || name.contains("torch") {
+        MAP_NONE
+    } else if name == "water" || name == "bubble_column" || name.contains("kelp") || name.contains("seagrass") {
+        MAP_WATER
+    } else if name == "grass_block" {
+        MAP_GRASS
+    } else if name.ends_with("_leaves") || name.contains("grass") || name.contains("fern") || name.contains("flower") {
+        MAP_PLANT
+    } else if name.contains("sand") {
+        2
+    } else if name.contains("snow") || name.contains("ice") {
+        8
+    } else if name.contains("dirt") || name.contains("mud") || name.contains("farmland") {
+        10
+    } else if name.contains("log") || name.contains("planks") || name.contains("wood") {
+        13
+    } else {
+        11
+    }
 }
 
-/// The kind of one state from its name and what the game says of it.
-pub fn kind_of(full: &str, solid_render: bool, emission: u8) -> u8 {
+/// Blocks you can see the ground under from afar: leaves, logs and wood, huge mushrooms, vines,
+/// bamboo and the like (plants with a plant map colour count as well, by their colour). The far
+/// terrain draws them as a canopy over the ground, not as a column down to it.
+pub fn see_through(full: &str) -> bool {
     let name = full.split('[').next().unwrap_or(full);
-    let air = matches!(name, "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air");
-    let fluid = matches!(name, "minecraft:water" | "minecraft:lava");
-    let chorus = matches!(name, "minecraft:chorus_plant" | "minecraft:chorus_flower");
-    let kept = !air
-        && (solid_render
-            || name.ends_with("_leaves")
-            || chorus
-            || fluid
-            || nearly_full(name)
-            || full_but_clear(name));
-    let holds_water = full.contains("waterlogged=true")
-        || matches!(
-            name,
-            "minecraft:kelp" | "minecraft:kelp_plant" | "minecraft:seagrass" | "minecraft:tall_seagrass"
-                | "minecraft:bubble_column"
-        );
-    let watery = !kept && !air && holds_water;
-    (u8::from(kept || watery) * KEPT)
-        | (u8::from(fluid || watery) * FLUID)
-        | (u8::from(watery) * WATERY)
-        | (u8::from(full == "minecraft:air") * AIR)
-        | (emission.min(15) << 4)
+    let name = name.rsplit(':').next().unwrap_or(name);
+    name.ends_with("_leaves")
+        || name.ends_with("_log")
+        || name.ends_with("_wood")
+        || name.ends_with("_hyphae")
+        || name.ends_with("mushroom_block")
+        || matches!(name, "mushroom_stem" | "crimson_stem" | "warped_stem" | "bamboo" | "mangrove_roots" | "muddy_mangrove_roots")
+        || name.contains("vine")
+        || name.contains("azalea")
+        || matches!(name, "bee_nest" | "cocoa" | "glow_lichen" | "spore_blossom" | "pale_hanging_moss" | "hanging_roots")
 }
+
+/// The trunk part of a tree: logs, wood, stems (drawn as a trunk under the canopy).
+pub fn is_trunk(full: &str) -> bool {
+    let name = full.split('[').next().unwrap_or(full);
+    let name = name.rsplit(':').next().unwrap_or(name);
+    name.ends_with("_log") || name.ends_with("_wood") || name.ends_with("_hyphae") || matches!(name, "mushroom_stem" | "crimson_stem" | "warped_stem" | "bamboo")
+}
+
+/// A snow layer (not the snow block): on leaves it is part of the canopy.
+pub fn is_snow_layer(full: &str) -> bool {
+    let name = full.split('[').next().unwrap_or(full);
+    name.rsplit(':').next().unwrap_or(name) == "snow"
+}
+
+/// Vanilla's map colours (`MapColor.MATERIAL_COLORS`), for when the game didn't give them.
+pub const VANILLA_PALETTE: [u32; 62] = [
+    0x000000, 0x7FB238, 0xF7E9A3, 0xC7C7C7, 0xFF0000, 0xA0A0FF, 0xA7A7A7, 0x007C00, 0xFFFFFF,
+    0xA4A8B8, 0x976D4D, 0x707070, 0x4040FF, 0x8F7748, 0xFFFCF5, 0xD87F33, 0xB24CD8, 0x6699D8,
+    0xE5E533, 0x7FCC19, 0xF27FA5, 0x4C4C4C, 0x999999, 0x4C7F99, 0x7F3FB2, 0x334CB2, 0x664C33,
+    0x667F33, 0x993333, 0x191919, 0xFAEE4D, 0x5CDBD5, 0x4A80FF, 0x00D93A, 0x815631, 0x700200,
+    0xD1B1A1, 0x9F5224, 0x95576C, 0x706C8A, 0xBA8524, 0x677535, 0xA04D4E, 0x392923, 0x876B62,
+    0x575C5C, 0x7A4958, 0x4C3E5C, 0x4C3223, 0x4C522A, 0x8E3C2E, 0x251610, 0xBD3031, 0x943F61,
+    0x5C191D, 0x167E86, 0x3A8E8C, 0x562C3E, 0x14B485, 0x646464, 0xD8AF93, 0x7FA796,
+];
 
 pub struct Table {
     ids: HashMap<String, u32>,
     /// A block's first state, for a name the list doesn't have exactly.
     first: HashMap<String, u32>,
-    pub kinds: Vec<u8>,
-    /// `lod::water_source`: the first plain kept fluid without light.
-    pub water: Option<u32>,
-    biomes: HashMap<String, u16>,
-    plains: u16,
+    /// Each state's map colour id.
+    pub maps: Vec<u8>,
+    /// Map colour id → 0xRRGGBB.
+    pub palette: Vec<u32>,
+    /// Each state's top texture colour, `0x01RRGGBB` (0: none known).
+    pub textures: Vec<u32>,
+}
+
+/// The average colour of RGBA8 pixels, clear ones left out: `0x01RRGGBB`, 0 if all are clear.
+pub fn average_colour(rgba: &[u8]) -> u32 {
+    let (mut sum, mut weight) = ([0u64; 3], 0u64);
+    for p in rgba.chunks_exact(4) {
+        let a = u64::from(p[3]);
+        for c in 0..3 {
+            sum[c] += u64::from(p[c]) * a;
+        }
+        weight += a;
+    }
+    if weight == 0 {
+        return 0;
+    }
+    let ch = |c: usize| ((sum[c] + weight / 2) / weight) as u32;
+    0x0100_0000 | (ch(0) << 16) | (ch(1) << 8) | ch(2)
 }
 
 impl Table {
-    /// `biomes`: the game's biomes in id order; empty takes the vanilla list.
-    pub fn new(names: &[String], kinds: Vec<u8>, biomes: &[String]) -> Self {
+    pub fn new(names: &[String], maps: Vec<u8>, palette: Vec<u32>) -> Self {
         let mut ids = HashMap::with_capacity(names.len());
         let mut first = HashMap::new();
         for (i, name) in names.iter().enumerate() {
@@ -133,16 +126,7 @@ impl Table {
             let block = name.split('[').next().unwrap_or(name).to_owned();
             first.entry(block).or_insert(i as u32);
         }
-        let water = kinds.iter().position(|&k| k == KEPT | FLUID).map(|i| i as u32);
-        let list: Vec<String> = if biomes.is_empty() {
-            BIOMES.iter().map(|b| format!("minecraft:{b}")).collect()
-        } else {
-            biomes.to_vec()
-        };
-        let biomes: HashMap<String, u16> =
-            list.into_iter().enumerate().map(|(i, b)| (b, i as u16)).collect();
-        let plains = biomes.get("minecraft:plains").copied().unwrap_or(0);
-        Self { ids, first, kinds, water, biomes, plains }
+        Self { ids, first, maps, palette, textures: Vec::new() }
     }
 
     /// The numeric id of a palette entry (`minecraft:water[level=0]`). Properties in another
@@ -163,13 +147,20 @@ impl Table {
         self.first.get(&block).copied().unwrap_or(0)
     }
 
-    pub fn kind(&self, state: u32) -> u8 {
-        self.kinds.get(state as usize).copied().unwrap_or(0)
+    /// The map colour id of a palette entry.
+    pub fn map(&self, name: &str) -> u8 {
+        self.maps.get(self.state(name) as usize).copied().unwrap_or(MAP_NONE)
     }
 
-    pub fn biome(&self, name: &str) -> u16 {
-        let key = if name.contains(':') { name.to_owned() } else { format!("minecraft:{name}") };
-        self.biomes.get(&key).copied().unwrap_or(self.plains)
+    /// The top texture colour of a palette entry, if the game gave it.
+    pub fn texture(&self, name: &str) -> Option<u32> {
+        let t = self.textures.get(self.state(name) as usize).copied().unwrap_or(0);
+        (t != 0).then_some(t & 0xFF_FFFF)
+    }
+
+    /// The colour of a map colour id.
+    pub fn rgb(&self, map: u8) -> u32 {
+        self.palette.get(usize::from(map)).copied().unwrap_or(0x707070)
     }
 }
 
@@ -186,37 +177,35 @@ mod tests {
     }
 
     #[test]
-    fn biomes_are_sorted_like_the_registry() {
-        let mut sorted = BIOMES.to_vec();
-        sorted.sort();
-        assert_eq!(sorted, BIOMES.to_vec());
-    }
-
-    #[test]
     fn states_are_found_whatever_the_property_order() {
         let names = state_names();
-        let kinds = names.iter().map(|n| kind_of(n, n == "minecraft:stone", 0)).collect();
-        let table = Table::new(&names, kinds, &[]);
+        let maps = names.iter().map(|n| guess_map(n)).collect();
+        let table = Table::new(&names, maps, VANILLA_PALETTE.to_vec());
         let water = table.state("minecraft:water[level=0]");
         assert_eq!(names[water as usize], "minecraft:water[level=0]");
-        assert_eq!(table.water, Some(water));
+        assert_eq!(table.map("minecraft:water[level=0]"), MAP_WATER);
         let leaves = table.state("minecraft:oak_leaves[waterlogged=false,persistent=true,distance=1]");
         assert_eq!(names[leaves as usize], "minecraft:oak_leaves[distance=1,persistent=true,waterlogged=false]");
         assert_eq!(table.state("minecraft:stone"), 1);
+        assert_eq!(table.map("minecraft:air"), MAP_NONE);
+        assert_eq!(table.map("twilightforest:giant_leaves"), MAP_NONE);
+        assert_eq!(table.texture("minecraft:stone"), None);
+        assert!(see_through("minecraft:oak_leaves[distance=1,persistent=false,waterlogged=false]"));
+        assert!(see_through("minecraft:spruce_log[axis=y]"));
+        assert!(see_through("minecraft:red_mushroom_block[down=true]"));
+        assert!(see_through("minecraft:mushroom_stem"));
+        assert!(!see_through("minecraft:stone"));
+        assert!(!see_through("minecraft:grass_block[snowy=false]"));
+        assert!(is_trunk("minecraft:birch_log[axis=y]"));
+        assert!(!is_trunk("minecraft:birch_leaves[distance=2,persistent=false,waterlogged=false]"));
+        assert!(is_snow_layer("minecraft:snow[layers=1]"));
+        assert!(!is_snow_layer("minecraft:snow_block"));
     }
 
     #[test]
-    fn the_games_biome_order_wins() {
-        let names = state_names();
-        let kinds = vec![0; names.len()];
-        let order: Vec<String> = ["minecraft:the_void", "minecraft:plains", "minecraft:mangrove_swamp"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let table = Table::new(&names, kinds, &order);
-        assert_eq!(table.biome("minecraft:mangrove_swamp"), 2);
-        assert_eq!(table.biome("unknown"), 1);
-        let fallback = Table::new(&names, vec![0; names.len()], &[]);
-        assert_eq!(fallback.biome("minecraft:sulfur_caves"), 53);
+    fn average_colour_leaves_clear_pixels_out() {
+        assert_eq!(average_colour(&[255, 0, 0, 255, 0, 0, 255, 255]), 0x0180_0080);
+        assert_eq!(average_colour(&[255, 255, 255, 0, 10, 20, 30, 255]), 0x010A_141E);
+        assert_eq!(average_colour(&[1, 2, 3, 0]), 0);
     }
 }

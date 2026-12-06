@@ -25,6 +25,7 @@ impl<T: Copy> Values<T> {
     }
 }
 
+#[allow(dead_code)] // the light is read to step over it; the far terrain doesn't use it
 pub struct Section {
     /// 4096 palette indices, y * 256 + z * 16 + x.
     pub blocks: Values<u16>,
@@ -35,11 +36,13 @@ pub struct Section {
     pub block: Light,
 }
 
+#[allow(dead_code)]
 pub enum Light {
     Uniform(u8),
     Nibbles(Vec<u8>),
 }
 
+#[allow(dead_code)]
 impl Light {
     pub fn get(&self, i: usize) -> u8 {
         match self {

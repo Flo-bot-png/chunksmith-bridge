@@ -1,17 +1,14 @@
-summary = "Shows the distant terrain a Chunksmith server hands out in Sunrise's own far terrain: everything players have explored, far beyond view distance."
+summary = "Draws the land beyond your render distance: the terrain a Chunksmith server hands out and the chunks you have visited."
 description = """
-[Chunksmith](https://modrinth.com/mod/chunksmith) is a server mod/plugin that builds distant-terrain (LOD) data from the server's own world and hands it to clients, made for Distant Horizons and voxy. This mod speaks its protocol (version 4, Chunksmith 4.x and newer) and puts that terrain into Sunrise's own far terrain, so you see land you have never visited, as far as other players have explored it.
+Sunrise no longer draws far terrain of its own, so this mod does: it meshes and draws distant land as blocks beyond the chunks the game has loaded, seamless at the edge of your render distance.
 
-**How it works**
-- When you join a server, the mod says hello on Chunksmith's `chunksmith:lod` channel. A server without Chunksmith ignores it.
-- It downloads the LOD regions around you, over Chunksmith's download port or the game connection, and converts every chunk into Sunrise's far-terrain format, beside what Sunrise keeps of the chunks you saw yourself (those always win).
-- Each region is downloaded once and kept; new terrain shows after you rejoin.
+**Where the land comes from**
+- [Chunksmith](https://modrinth.com/mod/chunksmith), a server mod/plugin that builds distant-terrain (LOD) data for Distant Horizons and voxy. This mod speaks its protocol (version 4, Chunksmith 4.x and newer), so you see land you have never visited, as far as the server has it.
+- **Visited chunks:** chunks you have been to are remembered as you last saw them. This works on any server, with or without Chunksmith.
 
-**Requirements**
-- Sunrise's far terrain on: Options → Graphics → **LOD distance** above 0.
-- A server running Chunksmith with LOD data.
+**Settings** (Options → Mods → Chunksmith Bridge): far terrain distance, detail, distant detail, block-by-block range, a vertex limit that keeps the GPU load in check, world fog on/off, and finer land while you zoom with a spyglass.
 
-**Network:** besides the hello and the downloads from the host the server names, no other hosts are contacted and no data is collected. Details and settings (radius, refresh) are in the README.
+**Network:** besides a hello on Chunksmith's channel and the downloads from the host the server names, no other hosts are contacted and no data is collected. Details are in the README.
 
 Tested on Linux. On Windows, some setups currently fail to build it because of a path-length limit in the launcher's build folder.
 """

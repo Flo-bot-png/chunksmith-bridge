@@ -1,17 +1,19 @@
-//! Chunksmith Bridge: distant terrain from a Chunksmith server, drawn by Sunrise.
+//! Chunksmith Bridge: distant terrain from a Chunksmith server.
 //!
 //! Chunksmith (a pre-generator mod/plugin by Kishku7) builds LOD data on the server and hands it
 //! to clients over the `chunksmith:lod` channel, meant for Distant Horizons and voxy. This mod
-//! speaks that protocol (version 4), downloads the regions around the player, and converts every
-//! chunk into Sunrise's own far-terrain format (`server-terrain/`), so Sunrise draws terrain the
-//! player has never visited. Sunrise's far terrain (Options → Graphics → LOD distance) must be on.
+//! speaks that protocol (version 4), downloads the regions around the player and draws them
+//! beyond the loaded chunks itself ([`far`]): Sunrise no longer has far terrain of its own.
 //!
 //! Licensed GPL-3.0-only, like Chunksmith, whose wire and file formats this follows.
 
-mod anvil;
-mod convert;
+mod colmap;
 mod cslod;
+mod far;
+mod ui;
+mod visited;
 mod http;
+mod mesh;
 mod states_data;
 mod table;
 mod wire;
@@ -27,15 +29,15 @@ use worker::{Event, Job, Source, Target};
 const CHANNEL: &str = "chunksmith:lod";
 const PROTOCOL: i32 = 4;
 /// How far around the player to ask for (blocks) unless `settings.txt` says `radius=`;
-/// Chunksmith serves at most 16384, as far as Sunrise draws far terrain.
+/// Chunksmith serves at most 16384.
 const RADIUS_BLOCKS: i32 = 8192;
 const MAX_RADIUS_BLOCKS: i32 = 16384;
 /// Ticks to wait for the game to list its biomes before falling back to vanilla's.
 const BIOME_WAIT: u32 = 100;
 /// Ask the server again for what's new this often (ticks: 5 minutes).
 const REINDEX: u32 = 6000;
-/// State kinds asked from the game per tick while the table is built.
-const KINDS_PER_TICK: usize = 3000;
+/// Block states asked from the game per tick while the table is built.
+const STATES_PER_TICK: usize = 3000;
 
 struct Hello {
     available: bool,
@@ -67,8 +69,6 @@ struct Session {
     /// The index's hash of each region asked for in-band, so a stored one is known next time.
     inband_hash: HashMap<(String, i32, i32), i64>,
     send_said: bool,
-    /// Ask the worker to convert waiting regions on the next tick.
-    merge_free: bool,
     /// Regions asked for and not yet stored or failed: a re-index doesn't ask for them again.
     in_flight: std::collections::HashSet<(String, i32, i32)>,
 }
@@ -77,29 +77,64 @@ struct Session {
 struct State {
     inbox: Vec<Vec<u8>>,
     names: Option<Vec<String>>,
-    kinds: Vec<u8>,
+    maps: Vec<u8>,
+    /// Each state's colour from its top texture (`table::Table::textures`), as `maps` grows.
+    textures: Vec<u32>,
+    /// Block states the far terrain draws as a canopy (leaves, logs...), as the table grows.
+    see_through: Vec<BlockState>,
+    trunks: Vec<BlockState>,
+    snow: Vec<BlockState>,
+    /// Texture colours already read, by sprite.
+    sprite_colours: HashMap<(u32, u32), u32>,
     table_done: bool,
     jobs: Option<Sender<Job>>,
     events: Option<Receiver<Event>>,
     session: Option<Session>,
-    merged: bool,
-    /// Table building: states the game knew, answered for, and called solid; tries.
+    /// Table building: states the game knew and those with a map colour; tries.
     found: usize,
-    answered: usize,
-    solid: usize,
+    coloured: usize,
     attempts: u32,
     /// Ticks since the game was asked for its biomes (`refresh_biome_colors`).
     biomes_asked: Option<u32>,
-    /// `table_from_last_session` was tried (once, at the first tick outside a world).
-    tried_cache: bool,
 }
 
 #[derive(Default)]
 struct Mod {
     state: Mutex<State>,
-    /// The game's biomes in the order `biome_colors` names them (its id order). Its own lock:
-    /// the hook can run inside `refresh_biome_colors`, while the tick holds `state`.
+    /// The game's biomes as `biome_colors` names them. Its own lock: the hook can run inside
+    /// `refresh_biome_colors`, while the tick holds `state`.
     biomes: Mutex<Vec<String>>,
+    /// The far terrain; its own lock, taken by the render hooks every frame.
+    far: Mutex<far::Far>,
+    /// Chunks you have been to, kept for the far terrain.
+    visited: Mutex<visited::Visited>,
+}
+
+/// `view=` (blocks to draw the far terrain to) and `detail=` (columns a cell nearby).
+fn far_settings() -> far::Look {
+    let view = setting("view").and_then(|v| v.parse::<i32>().ok()).unwrap_or(far::VIEW).clamp(512, MAX_RADIUS_BLOCKS);
+    let detail = setting("detail").and_then(|v| v.parse::<usize>().ok()).unwrap_or(far::DETAIL).clamp(1, 32);
+    // `distant=`: blocks out to which the land stays as detailed as near the player.
+    let distant = setting("distant")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|d| d.is_finite())
+        .unwrap_or(far::DISTANT)
+        .clamp(far::DISTANT_MIN, far::DISTANT_MAX);
+    // `budget=`: millions of vertices at most. Kept low: tens of millions hung an integrated GPU.
+    let budget = setting("budget").and_then(|v| v.parse::<u64>().ok()).unwrap_or(far::BUDGET_M).clamp(2, 40);
+    // `full=`: blocks past the world's chunks drawn block by block.
+    let full = setting("full").and_then(|v| v.parse::<f64>().ok()).filter(|f| f.is_finite()).unwrap_or(32.0).clamp(32.0, 512.0);
+    // `fog=false`: no fog at all, the far terrain only fades out at its end.
+    let fog = !setting("fog").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "false" | "off" | "no" | "0"));
+    // `zoom=`: 0 off, 1 normal (8 times), 2 high (32 times), 3 every block at the crosshair.
+    let zoom = setting("zoom").and_then(|v| v.parse::<u32>().ok()).unwrap_or(1).min(3);
+    let zoom_most = [1.0, 8.0, 32.0, 64.0][zoom as usize];
+    far::Look { view, detail, distant, budget, fog, full, zoom_most, every: zoom == 3 }
+}
+
+/// `visited=false` in `settings.txt`: chunks you have been to aren't kept.
+fn remember_visited() -> bool {
+    !setting("visited").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "false" | "off" | "no" | "0"))
 }
 
 /// `radius=` from `chunksmith-bridge/settings.txt`, else the default.
@@ -131,6 +166,28 @@ fn say(host: &mut dyn ClientHost, line: impl AsRef<str>) {
     if setting("chat").is_some_and(|v| v == "true") {
         let _ = host.chat_line(Text::literal(format!("[Chunksmith Bridge] {line}")));
     }
+}
+
+/// Set a `key=value` line of `chunksmith-bridge/settings.txt`, keeping the others.
+fn set_setting(key: &str, value: &str) {
+    let path = worker::base().join("settings.txt");
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut found = false;
+    let mut out: Vec<String> = text
+        .lines()
+        .map(|l| match l.split_once('=') {
+            Some((k, _)) if k.trim() == key => {
+                found = true;
+                format!("{key}={value}")
+            }
+            _ => l.to_owned(),
+        })
+        .collect();
+    if !found {
+        out.push(format!("{key}={value}"));
+    }
+    let _ = std::fs::create_dir_all(worker::base());
+    let _ = std::fs::write(&path, out.join("\n") + "\n");
 }
 
 /// A `key=value` line of `chunksmith-bridge/settings.txt`.
@@ -195,81 +252,95 @@ impl State {
         }
     }
 
-    /// Asks the game what each block state is, a slice a tick, then hands the table to the worker.
-    /// Only in a world: the game's block facts may not be there before.
-    fn build_table(&mut self, host: &mut dyn ClientHost, biomes: &[String]) {
+    /// Asks the game for each block state's map colour, a slice a tick, then keeps the table for
+    /// the far terrain. Only in a world: the game's block facts may not be there before.
+    fn build_table(&mut self, host: &mut dyn ClientHost) {
         let names = self.names.get_or_insert_with(table::state_names);
-        let start = self.kinds.len();
-        let end = (start + KINDS_PER_TICK).min(names.len());
+        let start = self.maps.len();
+        let end = (start + STATES_PER_TICK).min(names.len());
+        let mut states = Vec::with_capacity(end - start);
         for name in &names[start..end] {
-            let (solid, emission) = match host.block_state_id(name) {
+            let state = host.block_state_id(name);
+            if let Some(state) = state {
+                if table::see_through(name) {
+                    self.see_through.push(state);
+                }
+                if table::is_trunk(name) {
+                    self.trunks.push(state);
+                }
+                if table::is_snow_layer(name) {
+                    self.snow.push(state);
+                }
+            }
+            let map = match state {
                 Some(state) => {
                     self.found += 1;
-                    let solid = host.block_states().is_solid_render(state);
-                    if solid.is_some() {
-                        self.answered += 1;
-                    }
-                    (solid.unwrap_or(false), host.block_states().light_emission(state).unwrap_or(0))
+                    host.block_states().map_color(state)
                 }
-                None => (false, 0),
+                None => None,
             };
-            self.solid += usize::from(solid);
-            self.kinds.push(table::kind_of(name, solid, emission));
+            self.coloured += usize::from(map.is_some_and(|m| m != table::MAP_NONE));
+            self.maps.push(map.unwrap_or_else(|| table::guess_map(name)));
+            states.push(state);
         }
-        if self.kinds.len() >= names.len() {
-            // Stone and friends are solid by the thousand; far fewer means the game didn't answer.
-            if self.solid < 1000 {
+        // The colour of each state's top: its texture's average, as the world shows it (the map
+        // palette is far off for some, mycelium is bright purple there).
+        let known: Vec<BlockState> = states.iter().flatten().copied().collect();
+        let mut sprites = host.block_sprites(&known).into_iter();
+        for state in &states {
+            let sprite = state.and_then(|_| sprites.next().flatten()).and_then(|s| {
+                // Up is the second side (down, up, north, south, west, east).
+                s.sides.get(1).and_then(|faces| faces.first()).map(|f| f.sprite).or(s.particle)
+            });
+            let colour = sprite.map_or(0, |sprite| {
+                *self.sprite_colours.entry((sprite.array, sprite.layer)).or_insert_with(|| {
+                    host.render_assets().atlas_sprite_pixels(sprite).map_or(0, |p| table::average_colour(&p.rgba))
+                })
+            });
+            self.textures.push(colour);
+        }
+        if self.maps.len() >= names.len() {
+            // Stone and friends have colours by the thousand; far fewer means the game didn't answer.
+            if self.coloured < 1000 {
                 self.attempts += 1;
                 if self.attempts < 3 {
-                    self.kinds.clear();
-                    self.solid = 0;
+                    self.maps.clear();
+                    self.textures.clear();
+                    self.see_through.clear();
+                    self.trunks.clear();
+                    self.snow.clear();
                     self.found = 0;
-                    self.answered = 0;
+                    self.coloured = 0;
                     return;
                 }
                 say(host, format!(
-                    "the game told only {} of {} block states ({} answers): guessing what is solid by name",
-                    self.found,
-                    names.len(),
-                    self.answered
+                    "the game told the map colours of only {} of {} block states: guessing them by name",
+                    self.coloured,
+                    names.len()
                 ));
-                self.kinds = names.iter().map(|n| table::kind_of(n, table::guess_solid(n), 0)).collect();
+                self.maps = names.iter().map(|n| table::guess_map(n)).collect();
             }
-            let _ = std::fs::create_dir_all(worker::base());
-            let _ = std::fs::write(worker::base().join("biomes.txt"), biomes.join("\n"));
-            // For the next start: converting what waits before you join a world.
-            let _ = std::fs::write(worker::base().join("kinds.bin"), &self.kinds);
-            let built = table::Table::new(names, std::mem::take(&mut self.kinds), biomes);
+            let mut palette = table::VANILLA_PALETTE.to_vec();
+            palette.resize(64, 0x707070);
+            for (id, slot) in palette.iter_mut().enumerate().skip(1) {
+                if let Some([r, g, b, a]) = host.block_states().map_color_rgba(id as u8 * 4 + 2)
+                    && a > 0
+                {
+                    *slot = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                }
+            }
+            let _ = visited::SEE_THROUGH.set(std::mem::take(&mut self.see_through).into_iter().collect());
+            let _ = visited::TRUNKS.set(std::mem::take(&mut self.trunks).into_iter().collect());
+            let _ = visited::SNOW.set(std::mem::take(&mut self.snow).into_iter().collect());
+            let mut built = table::Table::new(names, std::mem::take(&mut self.maps), palette);
+            built.textures = std::mem::take(&mut self.textures);
+            self.sprite_colours.clear();
             let _ = worker::TABLE.set(Arc::new(built));
             self.names = None;
             self.table_done = true;
         }
     }
 
-    /// At the title screen: the table of the last session (`kinds.bin`, `biomes.txt`), so what
-    /// waits is converted before you join a world. Nothing kept, or another game's block list:
-    /// the table is built in the world, as before.
-    fn table_from_last_session(&mut self) {
-        let base = worker::base();
-        let pending = std::fs::metadata(worker::pending_file()).map_or(0, |m| m.len());
-        if pending == 0 {
-            return;
-        }
-        let (Ok(kinds), Ok(biomes)) = (std::fs::read(base.join("kinds.bin")), std::fs::read_to_string(base.join("biomes.txt"))) else {
-            return;
-        };
-        let names = table::state_names();
-        if kinds.len() != names.len() {
-            return;
-        }
-        let biomes: Vec<String> = biomes.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
-        let _ = worker::TABLE.set(Arc::new(table::Table::new(&names, kinds, &biomes)));
-        self.table_done = true;
-    }
-
-    fn job(&self, job: Job) -> bool {
-        self.jobs.as_ref().is_some_and(|j| j.send(job).is_ok())
-    }
 }
 
 impl Session {
@@ -293,7 +364,6 @@ impl Session {
             inband_busy: false,
             inband_hash: HashMap::new(),
             send_said: false,
-            merge_free: false,
             in_flight: Default::default(),
         }
     }
@@ -314,16 +384,8 @@ impl Session {
         }
     }
 
-    fn target(&self, dim: &str, rx: i32, rz: i32, player_region: Option<(i32, i32)>) -> Target {
-        let near = player_region.is_none_or(|(px, pz)| (rx - px).abs() <= 1 && (rz - pz).abs() <= 1);
-        Target {
-            server: self.server.clone(),
-            level: self.level.clone(),
-            wire_dim: dim.to_owned(),
-            rx,
-            rz,
-            near,
-        }
+    fn target(&self, dim: &str, rx: i32, rz: i32) -> Target {
+        Target { server: self.server.clone(), wire_dim: dim.to_owned(), rx, rz }
     }
 }
 
@@ -397,7 +459,7 @@ fn handle(host: &mut dyn ClientHost, state: &mut State, data: &[u8]) {
                     Some(known) => !refresh || *known == hash,
                     None => false,
                 };
-                let at = session.target(&dim, x, z, player_region);
+                let at = session.target(&dim, x, z);
                 if have && worker::store_path(&at).exists() || session.in_flight.contains(&(dim.clone(), x, z)) {
                     continue;
                 }
@@ -427,8 +489,7 @@ fn handle(host: &mut dyn ClientHost, state: &mut State, data: &[u8]) {
             session.inband_parts.entry(key.clone()).or_default().extend_from_slice(bytes);
             if last {
                 let bytes = session.inband_parts.remove(&key).unwrap_or_default();
-                let player_region = player_info(host).map(|(_, p)| p);
-                let at = session.target(&dim, x, z, player_region);
+                let at = session.target(&dim, x, z);
                 let hash = session.inband_hash.remove(&key).unwrap_or(0);
                 let _ = state.jobs.as_ref().map(|j| j.send(Job::Region { bytes, at, hash }));
             }
@@ -442,7 +503,6 @@ impl State {
     fn play(&mut self, host: &mut dyn ClientHost, address: String) {
         if self.session.as_ref().is_none_or(|s| s.address != address) {
             self.session = Some(Session::new(address));
-            self.merged = false;
         }
         if !self.table_done {
             return;
@@ -455,13 +515,6 @@ impl State {
         let info = player_info(host);
         if let Some((level, _)) = &info {
             session.level = level.clone();
-        }
-        // Convert what waits (a reconversion, regions that came while near) where it is safe now.
-        if session.ticks == 200 || session.merge_free {
-            session.merge_free = false;
-            if let Some((_, near)) = info.as_ref() {
-                let _ = self.jobs.as_ref().map(|j| j.send(Job::MergeFree { near: *near }));
-            }
         }
         // Say hello once the world has settled.
         if session.hello_at.is_none() && session.ticks >= 40 {
@@ -523,13 +576,16 @@ impl State {
         }
     }
 
-    fn drain_events(&mut self, host: &mut dyn ClientHost) {
-        let Some(events) = self.events.as_ref() else { return };
+    /// What the worker did. Returns the regions stored anew (dimension, x, z).
+    fn drain_events(&mut self, host: &mut dyn ClientHost) -> Vec<(String, i32, i32)> {
+        let mut stored = Vec::new();
+        let Some(events) = self.events.as_ref() else { return stored };
         let mut lines = Vec::new();
         while let Ok(event) = events.try_recv() {
             match event {
                 Event::Chat(line) => lines.push(line),
                 Event::Stored { wire_dim, rx, rz, hash } => {
+                    stored.push((wire_dim.clone(), rx, rz));
                     if let Some(s) = self.session.as_mut() {
                         s.finished += 1;
                         s.in_flight.remove(&(wire_dim.clone(), rx, rz));
@@ -541,11 +597,7 @@ impl State {
                             let _ = std::fs::write(&path, text);
                         }
                         if s.finished == s.queued {
-                            s.merge_free = true;
-                            lines.push(format!(
-                                "{} far regions stored - new ones show after you rejoin",
-                                s.finished
-                            ));
+                            lines.push(format!("{} far regions stored", s.finished));
                         }
                     }
                 }
@@ -560,6 +612,7 @@ impl State {
         for line in lines {
             say(host, line);
         }
+        stored
     }
 }
 
@@ -570,6 +623,36 @@ impl Hooks for Mod {
         if !biomes.iter().any(|b| b == event.biome) {
             biomes.push(event.biome.to_owned());
         }
+        far::record_tint(event.biome, event.colors.grass, event.colors.foliage, event.colors.water);
+    }
+
+    fn register_render_pipelines(&self, _context: &RegistrationContext, event: &mut RegisterRenderPipelinesEvent<'_>) {
+        event.register(far::pipeline());
+    }
+
+    fn prepare_render_buffers(&self, host: &dyn ClientHost, event: &mut PrepareRenderBuffersEvent<'_>) {
+        let mut far = self.far.lock().unwrap_or_else(|e| e.into_inner());
+        far.prepare(host, event.view, &mut *event.context);
+    }
+
+    fn render_level_stage(&self, _host: &dyn ClientHost, event: &mut RenderLevelStageEvent<'_>) {
+        let mut far = self.far.lock().unwrap_or_else(|e| e.into_inner());
+        far.draw(event.stage, &mut *event.context);
+    }
+
+    fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+        ui::register(r, far_settings(), remember_visited());
+    }
+
+    fn setting_changed(&self, _: &dyn Host, event: &mut SettingChangedEvent<'_>) {
+        if let Some((key, value)) = ui::line(event.key, event.value) {
+            set_setting(key, &value);
+        }
+    }
+
+    fn render_fog(&self, _host: &dyn ClientHost, event: &mut RenderFogEvent<'_>) {
+        let far = self.far.lock().unwrap_or_else(|e| e.into_inner());
+        far.fog(event);
     }
 
     fn client_packet(&self, _host: &mut dyn ClientHost, event: &mut ClientPacketEvent<'_>) {
@@ -587,13 +670,8 @@ impl Hooks for Mod {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.ensure_worker();
         let in_world = host.local_player().is_some();
-        worker::IN_WORLD.store(in_world, std::sync::atomic::Ordering::Relaxed);
-        if !state.table_done && !in_world && !state.tried_cache {
-            state.tried_cache = true;
-            state.table_from_last_session();
-        }
-        if !state.table_done && host.local_player().is_some() {
-            // First the game's own biome list: their ids are what Sunrise's files hold.
+        if !state.table_done && in_world {
+            // First the game's biomes and their colours, for tinting grass, leaves and water.
             match state.biomes_asked {
                 None => {
                     state.biomes_asked = Some(0);
@@ -601,34 +679,77 @@ impl Hooks for Mod {
                 }
                 Some(t) => state.biomes_asked = Some(t + 1),
             }
-            let biomes = self.biomes.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let waited = state.biomes_asked.unwrap_or(0) >= BIOME_WAIT;
-            if biomes.len() >= 10 || waited {
-                if biomes.len() < 10 && state.kinds.is_empty() && state.attempts == 0 {
-                    say(host, "the game didn't list its biomes: using vanilla's order");
-                }
-                let biomes = if biomes.len() >= 10 { biomes } else { Vec::new() };
-                state.build_table(host, &biomes);
+            let listed = self.biomes.lock().unwrap_or_else(|e| e.into_inner()).len();
+            if listed >= 10 || state.biomes_asked.unwrap_or(0) >= BIOME_WAIT {
+                state.build_table(host);
             }
         }
-        state.drain_events(host);
+        let stored = state.drain_events(host);
         let address = host
             .client_session()
             .client_server()
             .and_then(|s| s.address)
             .filter(|a| !a.is_empty())
             .map(str::to_owned);
+        // The far terrain's folder: this server's, for the dimension the player is in.
+        let info = player_info(host);
+        let dir = match (&address, &info) {
+            (Some(address), Some((level, _))) if in_world => {
+                Some(worker::dim_dir(&worker::server_folder(address), &level.replace([':', '/'], "_")))
+            }
+            _ => None,
+        };
         match address {
             Some(address) if in_world => state.play(host, address),
             _ => {
                 state.inbox.clear();
                 state.session = None;
-                // No world open: Sunrise has closed its far-terrain files, so what waited can go in.
-                if !in_world && state.table_done && !state.merged {
-                    state.merged = true;
-                    state.job(Job::MergePending);
+            }
+        }
+        drop(state);
+        let (player, daylight) = {
+            let h: &dyn Host = host;
+            let player = host.local_player().and_then(|p| p.entity().position(h));
+            // `Level.getSkyDarken` (0 by day, 11 at night in a storm): the far terrain dims with it.
+            let darken = info.as_ref().and_then(|(level, _)| host.level(level)?.get_sky_darken(h));
+            (player, darken.map_or(1.0, |d| 1.0 - (d.clamp(0, 11) as f32 / 11.0) * 0.7))
+        };
+        let look = far_settings();
+        let mut far = self.far.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dir) = &dir {
+            for (dim, rx, rz) in &stored {
+                if dir.ends_with(dim) {
+                    far.changed(*rx, *rz);
                 }
             }
+        }
+        far.tick(host, dir.clone(), player, daylight, look);
+        let notes = std::mem::take(&mut far.notes);
+        // Chunks the world has drawn are kept, to stay in the far terrain after you leave.
+        let drawn = far.drawn_columns();
+        drop(far);
+        let remember = remember_visited();
+        let level = info.as_ref().and_then(|(level, _)| host.level(level));
+        let mut visited = self.visited.lock().unwrap_or_else(|e| e.into_inner());
+        // Not under a roof (the nether's bedrock would be all it keeps).
+        let roofed = info.as_ref().is_some_and(|(level, _)| level.contains("nether"));
+        let started = std::time::Instant::now();
+        visited.tick(host, dir.as_deref().filter(|_| remember && !roofed), level, player, &drawn);
+        let visited_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let saved = std::mem::take(&mut visited.saved);
+        let visited_notes = std::mem::take(&mut visited.notes);
+        drop(visited);
+        for note in visited_notes {
+            say(host, note);
+        }
+        let mut far = self.far.lock().unwrap_or_else(|e| e.into_inner());
+        far.timing.add(far::Timing::VISITED, visited_ms);
+        for (rx, rz) in saved {
+            far.visited_changed(rx, rz);
+        }
+        drop(far);
+        for note in notes {
+            say(host, note);
         }
     }
 }
