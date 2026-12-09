@@ -18,6 +18,10 @@ Tested on Linux. On Windows, some setups currently fail to build it because of a
 categories = ["utility"]
 
 [[screenshots]]
+path = "page/far_terrain_horizon.png"
+caption = "Land to the horizon, thousands of blocks out, from a Chunksmith server"
+
+[[screenshots]]
 path = "page/far_terrain_island.png"
 caption = "Terrain far beyond view distance, from the server's Chunksmith data"
 
