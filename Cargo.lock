@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "mod-chunksmith_bridge"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "flate2",
  "libc",
