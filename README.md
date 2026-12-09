@@ -87,6 +87,11 @@ refresh=false
 - No other hosts, no data collected. The Frontier map export only writes Frontier's own map
   files on your computer (`sunrise-mod-data/frontier/maps/`) and its own
   `frontier-stamps.txt`.
+- What the server sends is checked before it is used: a dimension name must be one the server
+  offered and a plain folder name (`[a-z0-9_.-]`, not `.`/`..` or a Windows device name), so
+  nothing is written outside `chunksmith-bridge/<server>/`; the download host and token may not
+  hold control characters or spaces, so they can't add to the HTTP request; and in-band data is
+  taken only for regions the mod asked for, up to 256 MB a region and 512 MB at once.
 
 ## Requirements
 

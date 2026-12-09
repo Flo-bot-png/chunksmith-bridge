@@ -8,6 +8,12 @@ use std::time::Duration;
 const MAX_BODY: usize = 256 << 20;
 
 pub fn get(host: &str, port: u16, path: &str, token: &str) -> io::Result<Vec<u8>> {
+    // Host and token come from the server's hello, the path names its dimension: nothing in
+    // them may break the request line or the headers (`\r\n` would add headers or a second
+    // request). The hello is checked already; this keeps every request safe on its own.
+    if !request_safe(host, path, token) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "refused to send a request with control characters or spaces"));
+    }
     let addr = (host, port)
         .to_socket_addrs()?
         .next()
@@ -47,4 +53,22 @@ pub fn get(host: &str, port: u16, path: &str, token: &str) -> io::Result<Vec<u8>
         body.truncate(len);
     }
     Ok(body)
+}
+
+fn request_safe(host: &str, path: &str, token: &str) -> bool {
+    [host, path, token].iter().all(|s| !s.chars().any(|c| c.is_control() || c.is_whitespace()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_with_control_characters_are_refused() {
+        assert!(request_safe("browncow.playit.plus", "/lod/minecraft_overworld/r.1.-2.cslod", "token123"));
+        assert!(!request_safe("evil\r\nX: 1", "/lod/a/r.0.0.cslod", "t"));
+        assert!(!request_safe("host", "/lod/a b/r.0.0.cslod", "t"));
+        assert!(!request_safe("host", "/lod/a/r.0.0.cslod", "t\r\nInjected: 1"));
+        assert!(get("host", 1, "/x", "bad\r\ntoken").is_err_and(|e| e.kind() == io::ErrorKind::InvalidInput));
+    }
 }

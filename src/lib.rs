@@ -40,6 +40,46 @@ const REINDEX: u32 = 6000;
 /// Block states asked from the game per tick while the table is built.
 const STATES_PER_TICK: usize = 3000;
 
+/// Longest dimension name taken from the server.
+const MAX_DIM_LEN: usize = 128;
+/// In-band transfers: the most one region may take (as much as the download port allows), and
+/// all regions being received at once.
+const INBAND_REGION_MAX: usize = 256 << 20;
+const INBAND_TOTAL_MAX: usize = 512 << 20;
+
+/// A dimension name from the server goes into file paths and the download URL, so only one safe
+/// path component is taken: `[a-z0-9_.-]+`, not `.` or `..`, and no name Windows keeps for a
+/// device (`con`, `nul.txt`, `com1`...). Chunksmith names dimensions like `minecraft_overworld`.
+fn safe_dim(dim: &str) -> bool {
+    let stem = dim.split('.').next().unwrap_or(dim);
+    let device = matches!(stem, "con" | "prn" | "aux" | "nul")
+        || (stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.as_bytes()[3].is_ascii_digit());
+    !dim.is_empty()
+        && dim.len() <= MAX_DIM_LEN
+        && dim != "."
+        && dim != ".."
+        && !device
+        && dim.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// The download host and token from the server's hello go into the HTTP request: no control
+/// characters (a `\r\n` would add headers or a second request) and no spaces.
+fn safe_field(s: &str) -> bool {
+    s.len() <= 255 && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// What became of one in-band part.
+enum Part {
+    /// For a region we didn't ask for (or gave up on): thrown away.
+    Unasked,
+    /// More parts to come.
+    Waiting,
+    /// The region's last part: all of it.
+    Done(Vec<u8>),
+    /// Over the size limit: the region is dropped and counts as failed.
+    TooBig,
+}
+
 struct Hello {
     available: bool,
     port: u16,
@@ -435,6 +475,35 @@ impl Session {
     fn target(&self, dim: &str, rx: i32, rz: i32) -> Target {
         Target { server: self.server.clone(), wire_dim: dim.to_owned(), rx, rz }
     }
+
+    /// One part of an in-band region (message 103).
+    fn inband_part(&mut self, key: (String, i32, i32), bytes: &[u8], last: bool) -> Part {
+        self.inband_part_within(key, bytes, last, INBAND_REGION_MAX, INBAND_TOTAL_MAX)
+    }
+
+    /// Only regions we asked for in-band are taken (`inband_hash` holds them until their last
+    /// part), each up to `region_max` bytes and all of them together up to `total_max`; a region
+    /// past either limit is dropped and counts as failed, so the server can't fill our memory.
+    fn inband_part_within(&mut self, key: (String, i32, i32), bytes: &[u8], last: bool, region_max: usize, total_max: usize) -> Part {
+        if !self.inband_hash.contains_key(&key) {
+            return Part::Unasked;
+        }
+        let have = self.inband_parts.get(&key).map_or(0, Vec::len);
+        let held: usize = self.inband_parts.values().map(Vec::len).sum();
+        if have + bytes.len() > region_max || held + bytes.len() > total_max {
+            self.inband_parts.remove(&key);
+            self.inband_hash.remove(&key);
+            self.in_flight.remove(&key);
+            self.finished += 1;
+            return Part::TooBig;
+        }
+        self.inband_parts.entry(key.clone()).or_default().extend_from_slice(bytes);
+        if last {
+            Part::Done(self.inband_parts.remove(&key).unwrap_or_default())
+        } else {
+            Part::Waiting
+        }
+    }
 }
 
 fn player_info(host: &dyn ClientHost) -> Option<(String, (i32, i32))> {
@@ -469,7 +538,16 @@ fn handle(host: &mut dyn ClientHost, state: &mut State, data: &[u8]) {
                     host,
                 })
             };
-            let Some(hello) = parse(&mut r) else { return };
+            let Some(mut hello) = parse(&mut r) else { return };
+            if !safe_field(&hello.host) || !safe_field(&hello.token) {
+                say(host, "refused the server's Chunksmith hello: its download host or token has characters that don't belong there");
+                return;
+            }
+            let offered = hello.dims.len();
+            hello.dims.retain(|d| safe_dim(d));
+            if hello.dims.len() < offered {
+                say(host, format!("ignored {} dimension name(s) from the server that aren't plain folder names", offered - hello.dims.len()));
+            }
             if !hello.available {
                 say(host, "the server runs Chunksmith but has no LOD data for us (or another protocol version)");
             } else {
@@ -481,6 +559,10 @@ fn handle(host: &mut dyn ClientHost, state: &mut State, data: &[u8]) {
         }
         Some(102) => {
             let Some(dim) = r.utf() else { return };
+            // Only a dimension the hello offered: those are checked to be plain folder names.
+            if !session.hello.as_ref().is_some_and(|h| h.dims.contains(&dim)) {
+                return;
+            }
             let Some(count) = r.i32() else { return };
             if !(0..=65536).contains(&count) {
                 return;
@@ -539,12 +621,14 @@ fn handle(host: &mut dyn ClientHost, state: &mut State, data: &[u8]) {
             };
             let Some(bytes) = usize::try_from(len).ok().and_then(|n| r.take(n)) else { return };
             let key = (dim.clone(), x, z);
-            session.inband_parts.entry(key.clone()).or_default().extend_from_slice(bytes);
-            if last {
-                let bytes = session.inband_parts.remove(&key).unwrap_or_default();
-                let at = session.target(&dim, x, z);
-                let hash = session.inband_hash.remove(&key).unwrap_or(0);
-                let _ = state.jobs.as_ref().map(|j| j.send(Job::Region { bytes, at, hash }));
+            match session.inband_part(key.clone(), bytes, last) {
+                Part::Done(bytes) => {
+                    let at = session.target(&dim, x, z);
+                    let hash = session.inband_hash.remove(&key).unwrap_or(0);
+                    let _ = state.jobs.as_ref().map(|j| j.send(Job::Region { bytes, at, hash }));
+                }
+                Part::TooBig => say(host, format!("dropped far region {x} {z}: the server sent more than {} MB for it", INBAND_REGION_MAX >> 20)),
+                Part::Unasked | Part::Waiting => {}
             }
         }
         Some(104) => session.inband_busy = false,
@@ -644,10 +728,12 @@ impl State {
                         s.in_flight.remove(&(wire_dim.clone(), rx, rz));
                         if hash != 0 {
                             s.known.insert((wire_dim.clone(), rx, rz), hash);
+                            // Appended: rewriting the whole list for every region gets slow on long fetches.
                             let path = manifest_path(&s.server, &wire_dim);
-                            let mut text = std::fs::read_to_string(&path).unwrap_or_default();
-                            text.push_str(&format!("{rx} {rz} {hash}\n"));
-                            let _ = std::fs::write(&path, text);
+                            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                                use std::io::Write as _;
+                                let _ = writeln!(file, "{rx} {rz} {hash}");
+                            }
                         }
                         if s.finished == s.queued {
                             lines.push(format!("{} far regions stored", s.finished));
@@ -838,5 +924,60 @@ mod tests {
         // No size from the server, or a copy that can't be read: fetched again.
         assert_eq!(fetch(Some(1), 2, 0, true, false, || Some((300, 2_000_000))), Fetch::Grown);
         assert_eq!(fetch(Some(1), 2, 100, true, false, || None), Fetch::Grown);
+    }
+
+    #[test]
+    fn server_dimension_names_must_be_one_plain_folder() {
+        for good in ["minecraft_overworld", "minecraft_the_nether", "minecraft_the_end", "my-mod.sky_1", "console"] {
+            assert!(safe_dim(good), "{good}");
+        }
+        let long = "a".repeat(MAX_DIM_LEN + 1);
+        for bad in ["../x", "/x", "C:\\x", "a/b", "a\\b", "..", ".", "", "c:x", "x\r\nHost: evil", "Minecraft_Overworld", "con", "nul.txt", "com1", "lpt9", long.as_str()] {
+            assert!(!safe_dim(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn download_host_and_token_cant_break_the_request() {
+        for good in ["", "browncow.playit.plus", "192.168.1.20", "[::1]", "abc123-TOKEN_=="] {
+            assert!(safe_field(good), "{good}");
+        }
+        for bad in ["evil\r\nX-Other: 1", "host name", "tok\0en", "a\tb"] {
+            assert!(!safe_field(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn in_band_parts_are_taken_only_for_asked_regions_and_within_limits() {
+        let mut s = Session::new("test.example:25565".to_owned());
+        let key = ("minecraft_overworld".to_owned(), 1, 2);
+        // Not asked for: thrown away, nothing held.
+        assert!(matches!(s.inband_part_within(key.clone(), &[1, 2, 3], false, 10, 15), Part::Unasked));
+        assert!(s.inband_parts.is_empty());
+        // Asked for: the parts add up until the last one.
+        s.inband_hash.insert(key.clone(), 7);
+        s.in_flight.insert(key.clone());
+        assert!(matches!(s.inband_part_within(key.clone(), &[1, 2], false, 10, 15), Part::Waiting));
+        match s.inband_part_within(key.clone(), &[3], true, 10, 15) {
+            Part::Done(bytes) => assert_eq!(bytes, vec![1, 2, 3]),
+            _ => panic!("the last part should finish the region"),
+        }
+        // Over the limit for one region: dropped, counted as failed, and no longer taken.
+        let big = ("minecraft_overworld".to_owned(), 5, 5);
+        s.inband_hash.insert(big.clone(), 9);
+        s.in_flight.insert(big.clone());
+        assert!(matches!(s.inband_part_within(big.clone(), &[0; 8], false, 10, 15), Part::Waiting));
+        assert!(matches!(s.inband_part_within(big.clone(), &[0; 8], false, 10, 15), Part::TooBig));
+        assert!(!s.inband_parts.contains_key(&big) && !s.inband_hash.contains_key(&big) && !s.in_flight.contains(&big));
+        assert_eq!(s.finished, 1);
+        assert!(matches!(s.inband_part_within(big, &[1], true, 10, 15), Part::Unasked));
+        // Over the limit for all regions together.
+        let (a, b) = (("minecraft_overworld".to_owned(), 7, 0), ("minecraft_overworld".to_owned(), 8, 0));
+        for k in [&a, &b] {
+            s.inband_hash.insert(k.clone(), 1);
+        }
+        assert!(matches!(s.inband_part_within(a.clone(), &[0; 9], false, 10, 15), Part::Waiting));
+        assert!(matches!(s.inband_part_within(b.clone(), &[0; 9], false, 10, 15), Part::TooBig));
+        assert!(s.inband_parts.contains_key(&a));
     }
 }
