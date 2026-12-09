@@ -61,6 +61,28 @@ pub struct Chunk {
     pub sections: Vec<Section>,
 }
 
+/// Chunks in a whole region.
+pub const FULL: usize = SLOTS;
+
+/// How many chunks a stored region file holds (its slots in use), from its header alone; None
+/// when it can't be read.
+pub fn stored_chunks(path: &std::path::Path) -> Option<usize> {
+    let mut head = vec![0u8; SLOTS * 8];
+    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    Some(slots_used(&head))
+}
+
+fn slots_used(head: &[u8]) -> usize {
+    head.chunks_exact(8)
+        .take(SLOTS)
+        .filter(|s| {
+            let offset = i32::from_be_bytes([s[0], s[1], s[2], s[3]]);
+            let len = i32::from_be_bytes([s[4], s[5], s[6], s[7]]);
+            offset > 0 && len > 0
+        })
+        .count()
+}
+
 /// The records of one region file, in slot order.
 pub fn region_records(file: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
@@ -144,4 +166,27 @@ pub fn decode(record: &[u8]) -> Option<Chunk> {
         sections.push(Section { blocks, biomes, sky, block });
     }
     Some(Chunk { x, z, min_section, blocks, biomes, sections })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_header_tells_how_many_chunks_are_stored() {
+        let mut head = vec![0u8; SLOTS * 8];
+        for slot in [0usize, 5, 1023] {
+            head[slot * 8..slot * 8 + 4].copy_from_slice(&8192i32.to_be_bytes());
+            head[slot * 8 + 4..slot * 8 + 8].copy_from_slice(&100i32.to_be_bytes());
+        }
+        // An offset without a length is no chunk.
+        head[9 * 8..9 * 8 + 4].copy_from_slice(&8192i32.to_be_bytes());
+        assert_eq!(slots_used(&head), 3);
+        let path = std::env::temp_dir().join(format!("cs-slots-{}.cslod", std::process::id()));
+        std::fs::write(&path, &head).unwrap();
+        assert_eq!(stored_chunks(&path), Some(3));
+        std::fs::write(&path, &head[..100]).unwrap();
+        assert_eq!(stored_chunks(&path), None);
+        let _ = std::fs::remove_file(&path);
+    }
 }

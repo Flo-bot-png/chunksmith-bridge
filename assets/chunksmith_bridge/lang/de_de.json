@@ -38,5 +38,7 @@
   "chunksmith_bridge.zoom.0": "Aus",
   "chunksmith_bridge.zoom.1": "Normal (8x)",
   "chunksmith_bridge.zoom.2": "Hoch (32x)",
-  "chunksmith_bridge.zoom.3": "Jeder Block"
+  "chunksmith_bridge.zoom.3": "Jeder Block",
+  "chunksmith_bridge.setting.frontier": "Auf Frontiers Karte zeigen",
+  "chunksmith_bridge.setting.frontier.tooltip": "Zeigt das ferne Land (geladen und besucht) auch auf der Mini- und Weltkarte von Frontier, wo Frontier noch nichts kennt. Selbst Erkundetes geht immer vor."
 }

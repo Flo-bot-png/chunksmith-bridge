@@ -37,11 +37,12 @@ const FOG: &str = "fog";
 const VISITED: &str = "visited";
 const FULL: &str = "full";
 const ZOOM: &str = "zoom";
+const FRONTIER: &str = "frontier";
 /// Block-by-block ranges past the world's chunks.
 const FULLS: [f64; 5] = [32.0, 64.0, 128.0, 256.0, 512.0];
 
 /// Declares the settings, each starting from what `settings.txt` says now.
-pub fn register(r: &mut dyn Registrar, look: far::Look, visited: bool) {
+pub fn register(r: &mut dyn Registrar, look: far::Look, visited: bool, frontier: bool) {
     let zoom = if look.every { 3 } else { [1.0, 8.0, 32.0].iter().position(|&z| z == look.zoom_most).unwrap_or(1) };
     let specs = [
         SettingSpec::range(VIEW, "chunksmith_bridge.setting.view", 32.0, 1024.0, 32.0, f64::from(look.view / 16))
@@ -58,6 +59,7 @@ pub fn register(r: &mut dyn Registrar, look: far::Look, visited: bool) {
         SettingSpec::choice(ZOOM, "chunksmith_bridge.setting.zoom", (0..4).map(|i| format!("chunksmith_bridge.zoom.{i}")), zoom)
             .tooltip("chunksmith_bridge.setting.zoom.tooltip"),
         SettingSpec::toggle(VISITED, "chunksmith_bridge.setting.visited", visited).tooltip("chunksmith_bridge.setting.visited.tooltip"),
+        SettingSpec::toggle(FRONTIER, "chunksmith_bridge.setting.frontier", frontier).tooltip("chunksmith_bridge.setting.frontier.tooltip"),
     ];
     for spec in specs {
         let _ = r.register_setting(spec);
@@ -74,6 +76,7 @@ pub fn line(key: &str, value: SettingValue) -> Option<(&'static str, String)> {
         (FULL, SettingValue::Choice(i)) => ("full", (FULLS[i.min(FULLS.len() - 1)] as i64).to_string()),
         (FOG, SettingValue::Toggle(on)) => ("fog", on.to_string()),
         (VISITED, SettingValue::Toggle(on)) => ("visited", on.to_string()),
+        (FRONTIER, SettingValue::Toggle(on)) => ("frontier", on.to_string()),
         (ZOOM, SettingValue::Choice(i)) => ("zoom", i.min(3).to_string()),
         _ => return None,
     })

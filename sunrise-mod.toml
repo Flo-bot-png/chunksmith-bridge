@@ -1,7 +1,7 @@
 id = "chunksmith_bridge"
 name = "Chunksmith Bridge"
 version = "0.1.6"
-description = "Draws the distant terrain a Chunksmith server sends (meant for Distant Horizons / voxy) beyond your render distance, plus the chunks you have visited."
+description = "Draws the distant terrain a Chunksmith server sends (meant for Distant Horizons / voxy) beyond your render distance, plus the chunks you have visited, and can show it on Frontier's map."
 authors = ["Galaxis_Boarder"]
 license = "GPL-3.0-only"
 # A native mod: Rust in src/, compiled by `cargo sunrise-mod build` against the game build [native] pins.

@@ -200,6 +200,7 @@ name = "mod-chunksmith_bridge"
 version = "0.1.6"
 dependencies = [
  "flate2",
+ "libc",
  "sunrise-mod-api",
 ]
 

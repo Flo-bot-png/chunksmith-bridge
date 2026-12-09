@@ -21,9 +21,19 @@ draws it with its own renderer.
 4. **Visited chunks:** chunks you have been to are remembered as you last saw them and drawn
    the same way after you leave. This also works on servers without Chunksmith (not in
    singleplayer).
+5. **Frontier's map:** with Frontier (the minimap and world map mod) installed, the far land
+   (downloaded and visited) also shows on its minimap and world map wherever Frontier hasn't
+   been yet. What you explored yourself always wins: only columns Frontier has never seen are
+   filled. Without Frontier this part does nothing.
 
 The block and biome colours come from the game you're playing, so new blocks and biomes (and
-those a server adds) look right. Each region is downloaded once and kept.
+those a server adds) look right. Each region is downloaded once and kept. A region that was
+downloaded while the server had generated only part of it is fetched again once the server's
+copy has grown, so no ring of missing land stays around the area the server generated first.
+
+Far terrain you have seen is kept: compressed copies of the built meshes stay in memory and in
+`chunksmith-bridge/<server>/<dimension>/meshes/`, so after a rejoin or a new game it is back
+within seconds instead of being built again.
 
 `chunksmith-bridge/log.txt` tells you what's going on: `connected to Chunksmith`,
 `fetching N far regions`, `N far regions stored`, and how much far terrain is drawn.
@@ -44,6 +54,8 @@ Options → Mods → **Chunksmith Bridge**:
 - **Zoom Detail:** when you zoom (spyglass, zoom key) the land in view gets finer; *Every
   Block* draws the land at your crosshair block by block, however far away.
 - **Remember Visited Chunks:** keep chunks you have been to (on by default).
+- **Show on Frontier's Map:** put the far land on Frontier's minimap and world map (on by
+  default; nothing happens without Frontier).
 
 These are saved in `chunksmith-bridge/settings.txt` in the game folder, which also has:
 
@@ -55,7 +67,8 @@ refresh=false
 
 - `radius`: how far around you to download, in blocks (512 to 16384, default 8192). Every region
   of 512×512 blocks takes about 15 MB on disk: 8192 is up to ~12 GB, 16384 up to ~45 GB, if the
-  server has that much.
+  server has that much. While the disk has less than 2 GB free, nothing more is downloaded
+  (checked on Linux and macOS).
 - `refresh`: `true` downloads a region again when the server's copy changed. By default every
   region is downloaded once and then kept.
 - `chat`: `true` shows the mod's messages in the chat. They always go to
@@ -71,7 +84,9 @@ refresh=false
   its answer (usually the same host, Chunksmith's download port; the server may name another
   host). That host sees your IP address, the dimension and regions asked for, and the download
   token the server issued.
-- No other hosts, no data collected.
+- No other hosts, no data collected. The Frontier map export only writes Frontier's own map
+  files on your computer (`sunrise-mod-data/frontier/maps/`) and its own
+  `frontier-stamps.txt`.
 
 ## Requirements
 
@@ -86,6 +101,8 @@ refresh=false
 - Shader packs may not match the far terrain's depth and lighting.
 - The block and biome table is built once per game session: after switching to a server with
   other biomes or blocks, restart the game.
+- Frontier shows a filled region when it loads it: one it already holds in memory shows after
+  it lets go of it (two minutes unused) or the next time you join.
 
 ## Licence
 

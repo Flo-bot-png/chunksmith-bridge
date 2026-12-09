@@ -10,6 +10,7 @@
 mod colmap;
 mod cslod;
 mod far;
+mod frontier;
 mod ui;
 mod visited;
 mod http;
@@ -108,6 +109,8 @@ struct Mod {
     far: Mutex<far::Far>,
     /// Chunks you have been to, kept for the far terrain.
     visited: Mutex<visited::Visited>,
+    /// What the far terrain knows, put on Frontier's map too.
+    frontier: Mutex<frontier::Export>,
 }
 
 /// `view=` (blocks to draw the far terrain to) and `detail=` (columns a cell nearby).
@@ -135,6 +138,11 @@ fn far_settings() -> far::Look {
 /// `visited=false` in `settings.txt`: chunks you have been to aren't kept.
 fn remember_visited() -> bool {
     !setting("visited").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "false" | "off" | "no" | "0"))
+}
+
+/// `frontier=false` in `settings.txt`: Frontier's map is left alone.
+pub(crate) fn frontier_on() -> bool {
+    !setting("frontier").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "false" | "off" | "no" | "0"))
 }
 
 /// `radius=` from `chunksmith-bridge/settings.txt`, else the default.
@@ -234,6 +242,46 @@ fn address_host(address: &str) -> String {
 
 fn manifest_path(server: &str, dim: &str) -> std::path::PathBuf {
     worker::base().join(server).join(dim).join("manifest.txt")
+}
+
+/// What to do with a region the server lists.
+#[derive(Debug, PartialEq)]
+enum Fetch {
+    /// Our copy stays.
+    Keep,
+    /// We have none (or one we don't know the server's hash of).
+    New,
+    /// Changed on the server, and `refresh=true`.
+    Changed,
+    /// Ours lacks chunks and the server's copy has changed and grown since (Chunksmith's region
+    /// files only grow: new chunks, or chunks written anew).
+    Grown,
+}
+
+/// Whether to download a region the server lists with `hash` and `size` (bytes): `known` is
+/// its hash when we stored our copy, `exists` whether that copy is there, `stored` its chunks
+/// and bytes (read only when needed).
+///
+/// A region is fetched once and then kept (Sunrise updates the parts you see yourself), with
+/// `refresh=true` again whenever it changed. Kept regions that were downloaded while the server
+/// had generated only part of them are fetched again once the server's copy grew: they left a
+/// ring of missing land round the first pre-generated area for good. (The index's hash is made
+/// from the server's file time and size, and the size is in bytes: Chunksmith 4's
+/// `CsLodIndexScan`.)
+fn fetch(known: Option<i64>, hash: i64, size: i64, exists: bool, refresh: bool, stored: impl FnOnce() -> Option<(usize, u64)>) -> Fetch {
+    match known {
+        _ if !exists => Fetch::New,
+        None => Fetch::New,
+        Some(k) if k == hash => Fetch::Keep,
+        Some(_) if refresh => Fetch::Changed,
+        Some(_) => match stored() {
+            // Unreadable: fetch it whole.
+            None => Fetch::Grown,
+            // (A size of 0 or less: the server didn't say.)
+            Some((chunks, bytes)) if chunks < cslod::FULL && u64::try_from(size).map_or(true, |s| s == 0 || s > bytes) => Fetch::Grown,
+            Some(_) => Fetch::Keep,
+        },
+    }
 }
 
 impl State {
@@ -439,29 +487,32 @@ fn handle(host: &mut dyn ClientHost, state: &mut State, data: &[u8]) {
             }
             let mut regions = Vec::new();
             for _ in 0..count {
-                let (Some(x), Some(z), Some(hash), Some(_size)) = (r.i32(), r.i32(), r.i64(), r.i64()) else { return };
-                regions.push((x, z, hash));
+                let (Some(x), Some(z), Some(hash), Some(size)) = (r.i32(), r.i32(), r.i64(), r.i64()) else { return };
+                regions.push((x, z, hash, size));
             }
             session.load_manifest(&dim);
             let player_region = player_info(host).map(|(_, p)| p);
             if let Some((px, pz)) = player_region {
-                regions.sort_by_key(|(x, z, _)| (x - px).abs().max((z - pz).abs()));
+                regions.sort_by_key(|(x, z, _, _)| (x - px).abs().max((z - pz).abs()));
             }
             let Some(hello) = session.hello.as_ref() else { return };
             let fetch_host = if hello.host.is_empty() { address_host(&session.address) } else { hello.host.clone() };
             let (port, token) = (hello.port, hello.token.clone());
             let mut new = 0;
-            // A region is fetched once. After that it stays as it is (Sunrise updates the parts
-            // you see yourself); only with `refresh=true` is a changed copy fetched again.
+            let mut again = 0;
             let refresh = setting("refresh").is_some_and(|v| v == "true");
-            for (x, z, hash) in regions {
-                let have = match session.known.get(&(dim.clone(), x, z)) {
-                    Some(known) => !refresh || *known == hash,
-                    None => false,
-                };
-                let at = session.target(&dim, x, z);
-                if have && worker::store_path(&at).exists() || session.in_flight.contains(&(dim.clone(), x, z)) {
+            for (x, z, hash, size) in regions {
+                if session.in_flight.contains(&(dim.clone(), x, z)) {
                     continue;
+                }
+                let at = session.target(&dim, x, z);
+                let path = worker::store_path(&at);
+                let known = session.known.get(&(dim.clone(), x, z)).copied();
+                let stored = || Some((cslod::stored_chunks(&path)?, std::fs::metadata(&path).ok()?.len()));
+                match fetch(known, hash, size, path.exists(), refresh, stored) {
+                    Fetch::Keep => continue,
+                    Fetch::Grown => again += 1,
+                    Fetch::New | Fetch::Changed => {}
                 }
                 session.in_flight.insert((dim.clone(), x, z));
                 new += 1;
@@ -476,7 +527,9 @@ fn handle(host: &mut dyn ClientHost, state: &mut State, data: &[u8]) {
                     session.queued += 1;
                 }
             }
-            if new > 0 {
+            if again > 0 {
+                say(host, format!("fetching {new} far regions ({again} again: they were missing chunks the server has now)"));
+            } else if new > 0 {
                 say(host, format!("fetching {new} far regions"));
             }
         }
@@ -641,7 +694,7 @@ impl Hooks for Mod {
     }
 
     fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
-        ui::register(r, far_settings(), remember_visited());
+        ui::register(r, far_settings(), remember_visited(), frontier_on());
     }
 
     fn setting_changed(&self, _: &dyn Host, event: &mut SettingChangedEvent<'_>) {
@@ -699,6 +752,7 @@ impl Hooks for Mod {
             }
             _ => None,
         };
+        let address_for_map = address.clone().filter(|_| in_world);
         match address {
             Some(address) if in_world => state.play(host, address),
             _ => {
@@ -724,7 +778,13 @@ impl Hooks for Mod {
             }
         }
         far.tick(host, dir.clone(), player, daylight, look);
-        let notes = std::mem::take(&mut far.notes);
+        let regions = far.regions();
+        let mut notes = std::mem::take(&mut far.notes);
+        {
+            let mut export = self.frontier.lock().unwrap_or_else(|e| e.into_inner());
+            export.tick(host, dir.as_deref(), address_for_map.as_deref(), player, &regions);
+            notes.append(&mut export.notes);
+        }
         // Chunks the world has drawn are kept, to stay in the far terrain after you leave.
         let drawn = far.drawn_columns();
         drop(far);
@@ -751,5 +811,32 @@ impl Hooks for Mod {
         for note in notes {
             say(host, note);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regions_are_fetched_once_and_again_only_when_they_grew() {
+        let none = || -> Option<(usize, u64)> { panic!("the copy needn't be read") };
+        // No copy, or one we never knew the hash of.
+        assert_eq!(fetch(None, 1, 100, false, false, none), Fetch::New);
+        assert_eq!(fetch(Some(1), 1, 100, false, false, none), Fetch::New);
+        assert_eq!(fetch(None, 1, 100, true, false, none), Fetch::New);
+        // Unchanged: kept, refresh or not.
+        assert_eq!(fetch(Some(1), 1, 100, true, false, none), Fetch::Keep);
+        assert_eq!(fetch(Some(1), 1, 100, true, true, none), Fetch::Keep);
+        // Changed with refresh=true: always.
+        assert_eq!(fetch(Some(1), 2, 100, true, true, none), Fetch::Changed);
+        // Changed without it: a whole region stays.
+        assert_eq!(fetch(Some(1), 2, 9_000_000, true, false, || Some((cslod::FULL, 5_000_000))), Fetch::Keep);
+        // Part of a region: fetched again once the server's copy is bigger than ours.
+        assert_eq!(fetch(Some(1), 2, 9_000_000, true, false, || Some((300, 2_000_000))), Fetch::Grown);
+        assert_eq!(fetch(Some(1), 2, 2_000_000, true, false, || Some((300, 2_000_000))), Fetch::Keep);
+        // No size from the server, or a copy that can't be read: fetched again.
+        assert_eq!(fetch(Some(1), 2, 0, true, false, || Some((300, 2_000_000))), Fetch::Grown);
+        assert_eq!(fetch(Some(1), 2, 100, true, false, || None), Fetch::Grown);
     }
 }

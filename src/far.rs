@@ -41,8 +41,6 @@ pub const BUDGET_M: u64 = 8;
 const FILL: usize = 16;
 /// Every tile a region has.
 type Tiles = [usize; mesh::TILES * mesh::TILES];
-/// Meshes uploaded per frame at most, and jobs waiting at most.
-const UPLOADS_PER_FRAME: usize = 3;
 /// Ticks without a folder (no player: dead, between worlds) before the far terrain is dropped.
 const AWAY_TICKS: u32 = 20 * 60;
 
@@ -99,6 +97,14 @@ struct MeshJob {
     rz: i32,
     tiles: Tiles,
     source: PathBuf,
+    /// A kept copy to put back as it is, without a colour map or meshing (see [`Kept`]).
+    copy: Option<Arc<Vec<u8>>>,
+    /// That copy is of an older file: shown, then built anew.
+    outdated: bool,
+    /// The times of the files the copy was built from ([`source_stamps`]).
+    stamps: [u64; 2],
+    /// A copy kept on disk ([`mesh_file`]) to put back, read on the mesher's thread.
+    cached: Option<PathBuf>,
 }
 
 struct MeshDone {
@@ -107,6 +113,12 @@ struct MeshDone {
     rz: i32,
     tiles: Tiles,
     bytes: Vec<u8>,
+    /// The bytes compressed, kept to put the mesh back without building it.
+    copy: Arc<Vec<u8>>,
+    outdated: bool,
+    /// Put back from a copy, not built.
+    from_copy: bool,
+    stamps: [u64; 2],
 }
 
 struct Gpu {
@@ -117,6 +129,94 @@ struct Gpu {
     stale: bool,
 }
 
+/// A region's mesh as it was last put on the GPU, compressed. The game drops every mesh when
+/// the world closes (leaving, a rejoin, a resource reload): the far terrain is put back from
+/// these at once, nearest first, instead of building every region again (tens of seconds with
+/// a thousand regions), and only regions whose detail must change are built.
+struct Kept {
+    tiles: Tiles,
+    copy: Arc<Vec<u8>>,
+    /// Its region's file or visited columns changed since: built anew once it is back.
+    outdated: bool,
+    /// The times of the files it was built from ([`source_stamps`]).
+    stamps: [u64; 2],
+    /// On disk as it is ([`mesh_file`]).
+    written: bool,
+}
+
+/// The kept copies on disk, beside the regions: `meshes/r.X.Z.bin` (the detail of each tile,
+/// the times of the files it was built from, then the compressed mesh). A new game puts the far
+/// terrain back from these at once too, not only a rejoin.
+const MESHES: &str = "meshes";
+const MESH_MAGIC: &[u8; 4] = b"CBMS";
+const MESH_VERSION: u32 = 1;
+/// Copies changed since they were written go to disk this often (ticks: five minutes), and
+/// when you leave the server or the dimension.
+const MESH_SAVE_TICKS: u32 = 20 * 60 * 5;
+
+fn mesh_file(dir: &Path, rx: i32, rz: i32) -> PathBuf {
+    dir.join(MESHES).join(format!("r.{rx}.{rz}.bin"))
+}
+
+fn nanos(p: &Path) -> u64 {
+    std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as u64)
+}
+
+/// When a region's Chunksmith file and its visited columns were written (0: none): a mesh built
+/// from older ones is outdated.
+fn source_stamps(dir: &Path, rx: i32, rz: i32) -> [u64; 2] {
+    [nanos(&dir.join(format!("r.{rx}.{rz}.cslod"))), nanos(&visited::file(dir, rx, rz))]
+}
+
+fn encode_kept(tiles: &Tiles, stamps: [u64; 2], copy: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 4 + tiles.len() + 16 + copy.len());
+    out.extend_from_slice(MESH_MAGIC);
+    out.extend_from_slice(&MESH_VERSION.to_le_bytes());
+    out.extend(tiles.iter().map(|&t| t.min(255) as u8));
+    out.extend_from_slice(&stamps[0].to_le_bytes());
+    out.extend_from_slice(&stamps[1].to_le_bytes());
+    out.extend_from_slice(copy);
+    out
+}
+
+fn decode_kept(bytes: &[u8]) -> Option<(Tiles, [u64; 2], &[u8])> {
+    let n = mesh::TILES * mesh::TILES;
+    if bytes.len() < 8 + n + 16 || &bytes[..4] != MESH_MAGIC || bytes[4..8] != MESH_VERSION.to_le_bytes() {
+        return None;
+    }
+    let tiles: Tiles = std::array::from_fn(|i| usize::from(bytes[8 + i]));
+    let at = 8 + n;
+    let stamp = |k: usize| u64::from_le_bytes(bytes[at + k * 8..at + k * 8 + 8].try_into().unwrap_or_default());
+    Some((tiles, [stamp(0), stamp(1)], &bytes[at + 16..]))
+}
+
+/// Uploads a frame: at least one, then until this many bytes (or [`MAX_UPLOADS_PER_FRAME`]).
+const UPLOAD_BYTES_PER_FRAME: usize = 12 << 20;
+const MAX_UPLOADS_PER_FRAME: usize = 64;
+/// Ticks without a far terrain folder (on the title screen, in single player) before the kept
+/// copies are let go: half an hour.
+const KEEP_AWAY_TICKS: u32 = 20 * 60 * 30;
+
+fn zip(bytes: &[u8]) -> Vec<u8> {
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::with_capacity(bytes.len() / 3), flate2::Compression::fast());
+    let _ = std::io::Write::write_all(&mut enc, bytes);
+    enc.finish().unwrap_or_default()
+}
+
+fn unzip(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(bytes), &mut out);
+    // A mesh is whole vertices: anything else would draw garbage.
+    if out.len() % mesh::VERTEX_BYTES != 0 {
+        out.clear();
+    }
+    out
+}
+
 #[derive(Default)]
 pub struct Far {
     pipeline: Option<RenderPipelineRef>,
@@ -124,6 +224,16 @@ pub struct Far {
     pipeline_said: bool,
     ubo: Option<UniformBufferRef>,
     regions: HashMap<(i32, i32), Gpu>,
+    /// What is on the GPU, compressed, to put back at once (see [`Kept`]), and the folder it is
+    /// of; ticks without a folder.
+    kept: HashMap<(i32, i32), Kept>,
+    kept_dir: Option<PathBuf>,
+    gone: u32,
+    /// Writes kept copies to disk ([`MESHES`]) off the game's thread.
+    mesh_writer: Option<Sender<(PathBuf, Tiles, [u64; 2], Arc<Vec<u8>>)>>,
+    /// Since when the far terrain fills in (joining, or the game dropped every mesh), and how
+    /// many regions were put back from their copies and how many built, for the log.
+    filling: Option<(std::time::Instant, usize, usize)>,
     /// Asked of the mesher: region → cell.
     asked: HashMap<(i32, i32), Tiles>,
     /// How far the world's own chunks reach (blocks), from the mask; 0 before any are drawn.
@@ -187,14 +297,16 @@ pub struct Far {
 
 /// The colour map of a region: from its file beside the region when that is newer, else built
 /// from the region and kept.
-fn colour_map(source: &Path, rx: i32, rz: i32) -> Option<Arc<ColMap>> {
-    // Kept by region and the time its visited columns were written, so a new visit shows.
-    type Kept = VecDeque<((PathBuf, Option<std::time::SystemTime>), Arc<ColMap>)>;
+pub(crate) fn colour_map(source: &Path, rx: i32, rz: i32) -> Option<Arc<ColMap>> {
+    // Kept by region and the times the region and its visited columns were written, so a new
+    // visit shows, and so does a region downloaded again (it kept showing the old one).
+    type Stamp = (PathBuf, Option<std::time::SystemTime>, Option<std::time::SystemTime>);
+    type Kept = VecDeque<(Stamp, Arc<ColMap>)>;
     static KEPT: OnceLock<Mutex<Kept>> = OnceLock::new();
     let kept = KEPT.get_or_init(|| Mutex::new(VecDeque::new()));
     let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     let dir = source.parent()?;
-    let key = (source.to_owned(), modified(&visited::file(dir, rx, rz)));
+    let key = (source.to_owned(), modified(source), modified(&visited::file(dir, rx, rz)));
     if let Some((_, map)) = kept.lock().ok()?.iter().find(|(k, _)| k == &key) {
         return Some(map.clone());
     }
@@ -212,7 +324,12 @@ fn colour_map(source: &Path, rx: i32, rz: i32) -> Option<Arc<ColMap>> {
                 let tint = |b: &str| tints.get(b).copied().unwrap_or_default();
                 let map = colmap::build(&bytes, rx, rz, &table, &tint);
                 let _ = std::fs::create_dir_all(cache.parent()?);
-                let _ = std::fs::write(&cache, map.to_bytes());
+                // Written beside it and moved over: the far terrain's and the map's threads
+                // may build the same region at once, and must never read half a file.
+                let part = cache.with_extension(format!("part{:?}", std::thread::current().id()).replace(|c: char| !c.is_ascii_alphanumeric(), ""));
+                if std::fs::write(&part, map.to_bytes()).is_err() || std::fs::rename(&part, &cache).is_err() {
+                    let _ = std::fs::remove_file(&part);
+                }
                 map
             }
         }
@@ -241,12 +358,35 @@ fn mesher(jobs: Arc<Mutex<Receiver<MeshJob>>>, out: Sender<MeshDone>) {
             Err(_) => return,
         };
         let Ok(job) = job else { return };
-        // The block table comes with the world; wait for it.
-        while worker::TABLE.get().is_none() {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
-        let bytes = colour_map(&job.source, job.rx, job.rz).map(|m| mesh::build_tiles(&m, &job.tiles)).unwrap_or_default();
-        let done = MeshDone { generation: job.generation, rx: job.rx, rz: job.rz, tiles: job.tiles, bytes };
+        let dir = job.source.parent().map(Path::to_path_buf).unwrap_or_default();
+        let (mut tiles, mut stamps, mut outdated) = (job.tiles, job.stamps, job.outdated);
+        let (bytes, copy, from_copy) = if let Some(copy) = job.copy {
+            (unzip(&copy), copy, true)
+        } else if let Some(path) = &job.cached {
+            // A copy from disk: as it was built, outdated if its files changed since.
+            match std::fs::read(path).ok().as_deref().and_then(decode_kept) {
+                Some((t, st, copy)) => {
+                    (tiles, stamps) = (t, st);
+                    outdated = st != source_stamps(&dir, job.rx, job.rz);
+                    (unzip(copy), Arc::new(copy.to_vec()), true)
+                }
+                // Unreadable: nothing shows, and the region is built as usual.
+                None => {
+                    tiles = [0; mesh::TILES * mesh::TILES];
+                    (Vec::new(), Arc::new(Vec::new()), false)
+                }
+            }
+        } else {
+            // The block table comes with the world; wait for it (a copy needs none).
+            while worker::TABLE.get().is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            stamps = source_stamps(&dir, job.rx, job.rz);
+            let bytes = colour_map(&job.source, job.rx, job.rz).map(|m| mesh::build_tiles(&m, &job.tiles)).unwrap_or_default();
+            let copy = Arc::new(zip(&bytes));
+            (bytes, copy, false)
+        };
+        let done = MeshDone { generation: job.generation, rx: job.rx, rz: job.rz, tiles, bytes, copy, outdated, from_copy, stamps };
         if out.send(done).is_err() {
             return;
         }
@@ -481,6 +621,11 @@ fn scan(dir: &Path) -> Vec<(i32, i32)> {
 }
 
 impl Far {
+    /// The regions in the current folder (downloaded or visited).
+    pub fn regions(&self) -> Vec<(i32, i32)> {
+        self.files.clone()
+    }
+
     fn ensure_threads(&mut self) {
         if self.jobs.is_some() {
             return;
@@ -531,6 +676,9 @@ impl Far {
         if let Some(gpu) = self.regions.get_mut(&(rx, rz)) {
             gpu.stale = true;
         }
+        if let Some(kept) = self.kept.get_mut(&(rx, rz)) {
+            kept.outdated = true;
+        }
         if !self.files.contains(&(rx, rz)) {
             self.files.push((rx, rz));
         }
@@ -545,9 +693,119 @@ impl Far {
         if let Some(gpu) = self.regions.get_mut(&(rx, rz)) {
             gpu.stale = true;
         }
+        if let Some(kept) = self.kept.get_mut(&(rx, rz)) {
+            kept.outdated = true;
+        }
         if !self.files.contains(&(rx, rz)) {
             self.files.push((rx, rz));
         }
+    }
+
+    /// Writes the kept copies that changed since to disk, on their own thread.
+    fn save_kept(&mut self) {
+        let Some(dir) = self.kept_dir.clone() else { return };
+        if self.mesh_writer.is_none() {
+            let (tx, rx) = channel::<(PathBuf, Tiles, [u64; 2], Arc<Vec<u8>>)>();
+            let started = std::thread::Builder::new().name("chunksmith-meshes".into()).spawn(move || {
+                while let Ok((path, tiles, stamps, copy)) = rx.recv() {
+                    // Never the last room on the disk: the far terrain does without.
+                    if worker::free_bytes(&path.parent().map(Path::to_path_buf).unwrap_or_default()).is_some_and(|f| f < 2 << 30) {
+                        continue;
+                    }
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let part = path.with_extension("bin.part");
+                    if std::fs::write(&part, encode_kept(&tiles, stamps, &copy)).is_err() || std::fs::rename(&part, &path).is_err() {
+                        let _ = std::fs::remove_file(&part);
+                    }
+                }
+            });
+            if started.is_ok() {
+                self.mesh_writer = Some(tx);
+            }
+        }
+        let Some(writer) = &self.mesh_writer else { return };
+        for (&(x, z), kept) in self.kept.iter_mut() {
+            if kept.written || kept.outdated {
+                continue;
+            }
+            if writer.send((mesh_file(&dir, x, z), kept.tiles, kept.stamps, kept.copy.clone())).is_ok() {
+                kept.written = true;
+            }
+        }
+    }
+
+    /// Puts the copies kept on disk back, for the regions within `reach` blocks that have
+    /// neither a mesh nor a copy in memory (a new game, or after another dimension).
+    fn load_cached(&mut self, reach: f64) {
+        let Some(dir) = self.dir.clone() else { return };
+        let p = self.player;
+        let mut todo: Vec<(f64, (i32, i32))> = Vec::new();
+        for entry in std::fs::read_dir(dir.join(MESHES)).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some((x, z)) = name.strip_prefix("r.").and_then(|n| n.strip_suffix(".bin")).and_then(|n| n.split_once('.')) else { continue };
+            let (Ok(x), Ok(z)) = (x.parse::<i32>(), z.parse::<i32>()) else { continue };
+            let d = region_distance(p, x, z);
+            if d <= reach && !self.kept.contains_key(&(x, z)) && !self.regions.contains_key(&(x, z)) && !self.asked.contains_key(&(x, z)) {
+                todo.push((d, (x, z)));
+            }
+        }
+        todo.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, (x, z)) in todo {
+            let job = MeshJob {
+                generation: self.generation,
+                rx: x,
+                rz: z,
+                tiles: [0; mesh::TILES * mesh::TILES],
+                source: dir.join(format!("r.{x}.{z}.cslod")),
+                copy: None,
+                outdated: false,
+                stamps: [0; 2],
+                cached: Some(mesh_file(&dir, x, z)),
+            };
+            if self.jobs.as_ref().is_some_and(|j| j.send(job).is_ok()) {
+                self.asked.insert((x, z), [0; mesh::TILES * mesh::TILES]);
+            }
+        }
+    }
+
+    /// Puts every kept region without a mesh back on the GPU from its copy, nearest first.
+    fn restore_kept(&mut self) {
+        let Some(dir) = self.dir.clone() else { return };
+        if self.kept_dir.as_ref() != Some(&dir) {
+            return;
+        }
+        let p = self.player;
+        let mut todo: Vec<(f64, (i32, i32))> = self
+            .kept
+            .keys()
+            .filter(|k| !self.regions.contains_key(k) && !self.asked.contains_key(k))
+            .map(|&(x, z)| (region_distance(p, x, z), (x, z)))
+            .collect();
+        todo.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if todo.is_empty() {
+            return;
+        }
+        for (_, (x, z)) in todo {
+            let Some(kept) = self.kept.get(&(x, z)) else { continue };
+            let job = MeshJob {
+                generation: self.generation,
+                rx: x,
+                rz: z,
+                tiles: kept.tiles,
+                source: dir.join(format!("r.{x}.{z}.cslod")),
+                copy: Some(kept.copy.clone()),
+                outdated: kept.outdated,
+                stamps: kept.stamps,
+                cached: None,
+            };
+            let tiles = kept.tiles;
+            if self.jobs.as_ref().is_some_and(|j| j.send(job).is_ok()) {
+                self.asked.insert((x, z), tiles);
+            }
+        }
+        self.replan = true;
     }
 
     /// Once a tick: which server and dimension (`dir`, or none outside a server), where the
@@ -576,16 +834,46 @@ impl Far {
         // a minute. Dropping it at once made a respawn rebuild the whole far terrain.
         if dir.is_none() && self.dir.is_some() {
             self.away += 1;
+            // Left (or dead): what changed goes to disk now, in case the game ends here.
+            if self.away == 1 {
+                self.save_kept();
+            }
             if self.away < AWAY_TICKS {
                 return;
             }
         } else {
             self.away = 0;
         }
+        if self.dir.is_some() && self.ticks % MESH_SAVE_TICKS == 0 {
+            self.save_kept();
+        }
+        // Long without a folder (the title screen, single player): the copies are let go.
+        if dir.is_none() {
+            self.gone = self.gone.saturating_add(1);
+            if self.gone == KEEP_AWAY_TICKS {
+                self.kept.clear();
+                self.kept_dir = None;
+            }
+        } else {
+            self.gone = 0;
+        }
         if dir != self.dir {
             self.release_all(host);
             self.files = dir.as_deref().map(scan).unwrap_or_default();
+            if dir.is_some() && dir != self.kept_dir {
+                // Another server or dimension: the copies go to disk and make room.
+                self.save_kept();
+                self.kept.clear();
+                self.kept_dir = dir.clone();
+            }
             self.dir = dir;
+            // Back where the copies are of (a rejoin): the far terrain is there at once.
+            if let Some(player) = player {
+                self.player = player;
+            }
+            self.filling = self.dir.is_some().then(|| (std::time::Instant::now(), 0, 0));
+            self.restore_kept();
+            self.load_cached(f64::from(view) + 768.0);
         }
         self.view = view;
         if detail != self.detail || distant != self.distant || budget * 1_000_000 != self.budget {
@@ -610,6 +898,7 @@ impl Far {
         let gone: Vec<(i32, i32)> =
             self.regions.keys().copied().filter(|&(x, z)| region_distance(player, x, z) > reach).collect();
         for key in gone {
+            self.kept.remove(&key);
             if let Some(gpu) = self.regions.remove(&key)
                 && let Some(mesh) = gpu.mesh
             {
@@ -724,6 +1013,13 @@ impl Far {
             });
         }
         if self.asked.is_empty() && self.done.is_empty() && wanted.is_empty() {
+            if let Some((since, restored, built)) = self.filling.take() {
+                self.notes.push(format!(
+                    "far terrain complete: {} regions in {:.1} s ({restored} put back from kept copies, {built} built)",
+                    self.regions.len(),
+                    since.elapsed().as_secs_f64()
+                ));
+            }
             let next = next_step(coarsen, total, self.budget);
             if next > coarsen {
                 self.notes.push(format!(
@@ -737,7 +1033,17 @@ impl Far {
         }
         wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (_, (x, z), tiles) in wanted.into_iter().take(MAX_JOBS - self.asked.len()) {
-            let job = MeshJob { generation: self.generation, rx: x, rz: z, tiles, source: dir.join(format!("r.{x}.{z}.cslod")) };
+            let job = MeshJob {
+                generation: self.generation,
+                rx: x,
+                rz: z,
+                tiles,
+                source: dir.join(format!("r.{x}.{z}.cslod")),
+                copy: None,
+                outdated: false,
+                stamps: [0; 2],
+                cached: None,
+            };
             if self.jobs.as_ref().is_some_and(|j| j.send(job).is_ok()) {
                 self.asked.insert((x, z), tiles);
             }
@@ -802,11 +1108,17 @@ impl Far {
         // Nearest first.
         let p = self.player;
         self.done.sort_by(|a, b| region_distance(p, b.rx, b.rz).total_cmp(&region_distance(p, a.rx, a.rz)));
-        for _ in 0..UPLOADS_PER_FRAME {
+        // Up to a share of bytes a frame: a few large meshes near the player, or many small far
+        // ones (putting a thousand kept regions back takes a second, not a minute).
+        let mut room = UPLOAD_BYTES_PER_FRAME;
+        let mut count = 0;
+        while count < MAX_UPLOADS_PER_FRAME && (count == 0 || room > 0) {
             let Some(done) = self.done.pop() else { break };
             if done.generation != self.generation {
                 continue;
             }
+            count += 1;
+            room = room.saturating_sub(done.bytes.len());
             self.asked.remove(&(done.rx, done.rz));
             self.replan = true;
             let mesh = if done.bytes.is_empty() {
@@ -822,7 +1134,24 @@ impl Far {
                 }
             };
             let vertices = (done.bytes.len() / mesh::VERTEX_BYTES) as u32;
-            let old = self.regions.insert((done.rx, done.rz), Gpu { mesh, vertices, tiles: done.tiles, stale: false });
+            // An outdated copy put back is built anew once it shows.
+            let stale = done.outdated;
+            let old = self.regions.insert((done.rx, done.rz), Gpu { mesh, vertices, tiles: done.tiles, stale });
+            if mesh.is_some() || done.bytes.is_empty() {
+                // Put back from memory: as written as it was; from disk: written; built: not yet.
+                let key = (done.rx, done.rz);
+                let written = done.from_copy && self.kept.get(&key).is_none_or(|k| k.written && Arc::ptr_eq(&k.copy, &done.copy));
+                if !done.copy.is_empty() {
+                    self.kept.insert(key, Kept { tiles: done.tiles, copy: done.copy, outdated: done.outdated, stamps: done.stamps, written });
+                }
+            }
+            if let Some(filling) = &mut self.filling {
+                if done.from_copy {
+                    filling.1 += 1;
+                } else {
+                    filling.2 += 1;
+                }
+            }
             if let Some(old) = old
                 && let Some(mesh) = old.mesh
             {
@@ -846,11 +1175,14 @@ impl Far {
         let mut stray: Vec<(i32, i32)> = self.listed.keys().filter(|(x, z)| (x - px).abs().max((z - pz).abs()) > reach).copied().collect();
         stray.sort();
         let stray_inner = stray.iter().filter(|c| self.inner.contains(c)).count();
+        let kept: usize = self.kept.values().map(|k| k.copy.len()).sum();
         format!(
-            "{} regions ({} drawn last frame), {:.1} M vertices, budget step {}, reach {}, {} chunks listed, {} far out ({} inner) {:?}",
+            "{} regions ({} drawn last frame), {:.1} M vertices ({} kept in memory, {:.0} MB), budget step {}, reach {}, {} chunks listed, {} far out ({} inner) {:?}",
             self.regions.len(),
             self.drawn_regions,
             total as f64 / 1e6,
+            self.kept.len(),
+            kept as f64 / f64::from(1u32 << 20),
             self.coarsen,
             self.edge,
             self.listed.len(),
@@ -985,17 +1317,19 @@ impl Far {
                     }
                     if !self.pipeline_said {
                         self.pipeline_said = true;
-                        self.notes.push(format!("the far terrain couldn't be drawn ({what}): building it anew"));
+                        self.notes.push(format!("the far terrain couldn't be drawn ({what}): putting it back (from kept copies where there are any)"));
                     }
                 }
             }
         }
         self.active = !self.prepared.is_empty();
         if !stale.is_empty() {
-            // Their handles are dead: forget them (no release) and build those regions again.
-            for key in stale {
-                self.regions.remove(&key);
-            }
+            // Their handles are dead (the world closed: a rejoin, a resource reload), and so are
+            // all the others, drawn this frame or not: forget them all (no release) and put them
+            // back from their kept copies, or build them again.
+            self.regions.clear();
+            self.filling = Some((std::time::Instant::now(), 0, 0));
+            self.restore_kept();
             self.replan = true;
             self.pipeline_said = false;
         }
@@ -1060,6 +1394,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn kept_copies_give_the_mesh_back_whole() {
+        let map = {
+            let mut m = crate::colmap::ColMap::empty();
+            for (i, t) in m.top.iter_mut().enumerate() {
+                *t = 60 + (i % 7) as i16;
+            }
+            m
+        };
+        let bytes = mesh::build(&map, 4);
+        assert!(!bytes.is_empty());
+        let copy = zip(&bytes);
+        assert!(copy.len() < bytes.len());
+        assert_eq!(unzip(&copy), bytes);
+        // Not whole vertices (or not a copy at all): nothing, never garbage.
+        assert!(unzip(&zip(&bytes[..bytes.len() - 3])).is_empty());
+        assert!(unzip(b"junk").is_empty());
+    }
+
+    #[test]
+    fn kept_copies_on_disk_keep_their_tiles_and_times() {
+        let mut tiles: Tiles = [4; mesh::TILES * mesh::TILES];
+        tiles[0] = 1;
+        tiles[63] = 64;
+        tiles[5] = 0;
+        let copy = zip(&[7u8; 64]);
+        let bytes = encode_kept(&tiles, [123, u64::MAX], &copy);
+        let (t, stamps, back) = decode_kept(&bytes).unwrap();
+        assert_eq!(t, tiles);
+        assert_eq!(stamps, [123, u64::MAX]);
+        assert_eq!(back, &copy[..]);
+        assert_eq!(unzip(back), vec![7u8; 64]);
+        assert!(decode_kept(&bytes[..20]).is_none());
+        let mut other = bytes.clone();
+        other[4] = 9;
+        assert!(decode_kept(&other).is_none());
+        // A region's times: none before its files exist.
+        let dir = std::env::temp_dir().join(format!("cs-stamps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(source_stamps(&dir, 1, -2), [0, 0]);
+        std::fs::write(dir.join("r.1.-2.cslod"), b"x").unwrap();
+        assert_ne!(source_stamps(&dir, 1, -2)[0], 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn detail_coarsens_with_distance() {
         assert_eq!(cell_at(0.0, 4, DISTANT, 0), 4);
         assert_eq!(cell_at(1500.0, 4, DISTANT, 0), 8);
@@ -1089,7 +1469,7 @@ mod tests {
 
     #[test]
     fn the_budget_settles_near_it_without_swinging() {
-        // Vertices at each step: about 1.6 times fewer a step, as measured on a large server map.
+        // Vertices at each step: about 1.6 times fewer a step, as measured on browncow.
         let cost = |step: u32| (20_000_000.0 / 1.6f64.powi(step as i32)) as u64;
         let budget = 16_000_000;
         let mut step = 0;

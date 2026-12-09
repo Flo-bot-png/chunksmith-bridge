@@ -38,5 +38,7 @@
   "chunksmith_bridge.zoom.0": "Off",
   "chunksmith_bridge.zoom.1": "Normal (8x)",
   "chunksmith_bridge.zoom.2": "High (32x)",
-  "chunksmith_bridge.zoom.3": "Every Block"
+  "chunksmith_bridge.zoom.3": "Every Block",
+  "chunksmith_bridge.setting.frontier": "Show on Frontier's Map",
+  "chunksmith_bridge.setting.frontier.tooltip": "Puts the far land (downloaded and visited) on Frontier's minimap and world map, where Frontier hasn't been. Your own exploring always wins."
 }
